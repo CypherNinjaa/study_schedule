@@ -14,6 +14,7 @@ import { useDataStore } from '@/store/useDataStore';
 import { useUiStore } from '@/store/useUiStore';
 import { useData, useDayMetrics, useIndex, useRangeMetrics, useScore } from '@/hooks/useMetrics';
 import { Card, CardHeader } from '@/components/ui/Primitives';
+import { StudyAllocationCard } from '@/components/dashboard/StudyAllocationCard';
 import { TaskRow } from '@/components/tasks/TaskRow';
 import { HabitStrip } from '@/components/habits/HabitStrip';
 import { InsightList } from '@/components/insights/InsightList';
@@ -90,8 +91,6 @@ export function Dashboard() {
   );
   const daysIntoWeek = diffDaysISO(today, startOfWeekISO(today, data.settings.weekStartsOn));
   const showReviewBanner = !reviewDismissed && daysIntoWeek <= 1 && lastWeek.activeDays > 0;
-
-  const studyProgress = Math.min(100, Math.round((day.studyMinutes / (targets.study || 1)) * 100));
 
   return (
     <div className="space-y-5">
@@ -177,79 +176,18 @@ export function Dashboard() {
 
       {/* Main Focus Desk & Academic Ledger */}
       <div className="grid gap-4 lg:grid-cols-3">
-        {/* Left 2 cols: Today's Study Target & Session Gauge */}
-        <Card className="flex flex-col justify-between p-5 lg:col-span-2">
-          <div>
-            <div className="flex items-center justify-between border-b border-line pb-3.5">
-              <div className="flex items-center gap-2">
-                <span className="h-2 w-2 rounded-full bg-accent" aria-hidden />
-                <span className="text-xs font-medium text-muted">Study allocation</span>
-              </div>
-              <span className="text-xs text-muted tabular">
-                Target {formatMinutes(targets.study)}
-              </span>
-            </div>
-
-            <div className="mt-5 flex flex-wrap items-baseline justify-between gap-4">
-              <div>
-                <p className="text-xs font-medium text-muted">Logged today</p>
-                <div className="mt-1 flex items-baseline gap-2">
-                  <span className="text-4xl font-semibold tabular text-ink">
-                    {formatMinutes(day.studyMinutes)}
-                  </span>
-                  <span className="text-sm text-muted tabular">
-                    / {formatMinutes(targets.study)}
-                  </span>
-                </div>
-              </div>
-              <div className="text-right">
-                <p className="text-xs font-medium text-muted">Goal pace</p>
-                <p className="mt-1 text-sm font-medium tabular text-ink">
-                  {day.studyMinutes >= targets.study
-                    ? 'Target reached'
-                    : `${formatMinutes(Math.max(0, targets.study - day.studyMinutes))} remaining`}
-                </p>
-              </div>
-            </div>
-
-            {/* Disciplined progress gauge */}
-            <div className="mt-4">
-              <div className="h-2 w-full overflow-hidden rounded-full bg-line/60">
-                <div
-                  className="h-full rounded-full bg-accent transition-[width] duration-500"
-                  style={{ width: `${studyProgress}%` }}
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Sub-allocation metrics row */}
-          <div className="mt-6 grid grid-cols-3 divide-x divide-line border-t border-line pt-4">
-            <div className="pr-3">
-              <p className="text-[11px] font-medium text-muted">Coding</p>
-              <p className="mt-0.5 text-base font-semibold tabular text-ink">
-                {formatMinutes(day.codingMinutes)}
-              </p>
-              <p className="text-[11px] text-muted tabular">Target {formatMinutes(targets.coding)}</p>
-            </div>
-            <div className="px-3">
-              <p className="text-[11px] font-medium text-muted">Free time</p>
-              <p className="mt-0.5 text-base font-semibold tabular text-ink">
-                {formatMinutes(alloc.free)}
-              </p>
-              <p className="text-[11px] text-muted">Untracked</p>
-            </div>
-            <div className="pl-3">
-              <p className="text-[11px] font-medium text-muted">Week score</p>
-              <p className="mt-0.5 text-base font-semibold tabular text-ink">
-                {Math.round(week.avgScore)}
-              </p>
-              <p className="text-[11px] text-muted tabular">
-                {week.activeDays} active {week.activeDays === 1 ? 'day' : 'days'}
-              </p>
-            </div>
-          </div>
-        </Card>
+        {/* Left 2 cols: Study & Coding Allocation Graph */}
+        <StudyAllocationCard
+          day={day}
+          week={week}
+          targets={targets}
+          freeMinutes={alloc.free}
+          today={today}
+          onSelectDate={(date) => {
+            setActiveDate(date);
+            navigate('today');
+          }}
+        />
 
         {/* Right 1 col: Academic Standing & XP Ledger */}
         <Card className="flex flex-col justify-between p-5 lg:col-span-1">

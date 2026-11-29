@@ -16,6 +16,7 @@ export default {
         'accent-soft': 'rgb(var(--accent-soft) / <alpha-value>)',
         study: 'rgb(var(--c-study) / <alpha-value>)',
         code: 'rgb(var(--c-code) / <alpha-value>)',
+        'alloc-code': 'rgb(var(--alloc-code) / <alpha-value>)',
         college: 'rgb(var(--c-college) / <alpha-value>)',
         rel: 'rgb(var(--c-rel) / <alpha-value>)',
         sleep: 'rgb(var(--c-sleep) / <alpha-value>)',
