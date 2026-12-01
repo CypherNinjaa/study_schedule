@@ -27,6 +27,7 @@ export const DEFAULT_SETTINGS: Settings = {
     roundsBeforeLongBreak: 4,
     autoStartNext: false,
     soundEnabled: true,
+    timerStyle: 'snake',
   },
   notifications: {
     enabled: false,

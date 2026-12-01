@@ -14,12 +14,13 @@ import {
   Settings as SettingsIcon,
   SkipForward,
 } from 'lucide-react';
-import type { StudyMethod } from '@/types';
+import type { PomodoroTimerStyle, StudyMethod } from '@/types';
 import { updateSettings } from '@/store/actions';
 import { usePomodoroStore, PHASE_LABEL, type PomodoroPhase } from '@/store/usePomodoroStore';
 import { useData } from '@/hooks/useMetrics';
 import { Card, CardHeader } from '@/components/ui/Primitives';
-import { SnakeCircularTimer } from './SnakeCircularTimer';
+import { FocusTimerVisual } from './FocusTimerVisual';
+import { nextTimerStyle } from './timerMath';
 import { cn } from '@/utils/misc';
 
 const FOCUS_PRESETS = [15, 25, 45, 50, 60];
@@ -72,6 +73,7 @@ export function PomodoroTimer() {
       : phase === 'break'
         ? cfg.breakMinutes
         : cfg.longBreakMinutes) * 60;
+  const timerStyle: PomodoroTimerStyle = cfg.timerStyle ?? 'snake';
   const total = Math.max(displayTotal, remaining, 1);
   const progress = Math.min(1, Math.max(0, (total - remaining) / total));
   const mm = String(Math.floor(remaining / 60)).padStart(2, '0');
@@ -175,7 +177,11 @@ export function PomodoroTimer() {
 
   const updatePomodoroSetting = (patch: Partial<typeof cfg>) => {
     updateSettings({ pomodoro: { ...cfg, ...patch } });
-    if (!running) {
+    const durationEdited =
+      patch.focusMinutes !== undefined ||
+      patch.breakMinutes !== undefined ||
+      patch.longBreakMinutes !== undefined;
+    if (durationEdited && !running) {
       const nextFocus = patch.focusMinutes ?? cfg.focusMinutes;
       const nextBreak = patch.breakMinutes ?? cfg.breakMinutes;
       const nextLong = patch.longBreakMinutes ?? cfg.longBreakMinutes;
@@ -183,6 +189,14 @@ export function PomodoroTimer() {
         (phase === 'focus' ? nextFocus : phase === 'break' ? nextBreak : nextLong) * 60;
       setRemaining(nextSec, nextSec);
     }
+  };
+
+  const handleToggle = () => {
+    const { running: isRunning, startedAt } = usePomodoroStore.getState();
+    if (!isRunning && !startedAt) {
+      updatePomodoroSetting({ timerStyle: nextTimerStyle(timerStyle) });
+    }
+    toggle();
   };
 
   const shouldShowFsControls = fsControlsVisible || alerting;
@@ -227,9 +241,10 @@ export function PomodoroTimer() {
               </button>
             </div>
 
-            {/* Centered Snake Circular Progress Timer */}
+            {/* Centered Animated Focus Visualizer */}
             <div className="flex flex-1 items-center justify-center">
-              <SnakeCircularTimer
+              <FocusTimerVisual
+                style={timerStyle}
                 progress={progress}
                 timeText={timeText}
                 phaseLabel={PHASE_LABEL[phase]}
@@ -240,6 +255,7 @@ export function PomodoroTimer() {
                 subjectColor={selectedSubject?.color}
                 subjectCode={selectedSubject?.code}
                 sessionNote={label}
+                darkSurface
               />
             </div>
 
@@ -281,7 +297,7 @@ export function PomodoroTimer() {
 
                 <button
                   type="button"
-                  onClick={toggle}
+                  onClick={handleToggle}
                   className="btn-primary btn-sm px-4 gap-1.5"
                 >
                   {running ? <Pause size={14} /> : <Play size={14} />}
@@ -496,15 +512,16 @@ export function PomodoroTimer() {
             </div>
           )}
 
-          {/* Snake Circular Progress Timer */}
+          {/* Focus Timer Visualizer */}
           <div className="my-2 flex justify-center">
-            <SnakeCircularTimer
+            <FocusTimerVisual
+              style={timerStyle}
               progress={progress}
               timeText={timeText}
               phaseLabel={PHASE_LABEL[phase]}
               running={running}
               alerting={alerting}
-              size={240}
+              size={248}
               strokeWidth={9}
               subjectColor={selectedSubject?.color}
               subjectCode={selectedSubject?.code}
@@ -533,7 +550,7 @@ export function PomodoroTimer() {
               <Minus size={13} /> 5m
             </button>
 
-            <button type="button" className="btn-primary gap-1.5 px-4" onClick={toggle}>
+            <button type="button" className="btn-primary gap-1.5 px-4" onClick={handleToggle}>
               {running ? <Pause size={15} /> : <Play size={15} />}
               {running ? 'Pause' : remaining < total ? 'Resume' : 'Start'}
             </button>

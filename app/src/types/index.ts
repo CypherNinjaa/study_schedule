@@ -55,6 +55,8 @@ export interface Settings {
   autosaveDebounceMs: number;
 }
 
+export type PomodoroTimerStyle = 'snake' | 'hourglass' | 'chronometer';
+
 export interface PomodoroSettings {
   focusMinutes: number;
   breakMinutes: number;
@@ -62,6 +64,7 @@ export interface PomodoroSettings {
   roundsBeforeLongBreak: number;
   autoStartNext: boolean;
   soundEnabled: boolean;
+  timerStyle?: PomodoroTimerStyle;
 }
 
 export interface NotificationSettings {
