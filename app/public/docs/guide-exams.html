@@ -11,34 +11,50 @@
 <body>
 <main class="doc">
   <h1>Exams &amp; Schedule</h1>
-  <p class="lead">Schedule mid-terms, final exams, and practicals. Track countdown days, venues, and maintain an interactive syllabus preparation checklist.</p>
+  <p class="lead">Schedule mid-terms, end-semester exams, and multi-subject practicals under one title. Track per-subject dates, timings, venues, countdowns, and interactive syllabus checklists.</p>
 
   <h2 id="overview">Overview</h2>
-  <p>The Exams tab provides a dedicated timeline for your examination milestones. Linking each exam to a semester subject allows you to automatically import syllabus topics and gauge your preparation progress leading up to exam day.</p>
+  <p>The Exams page gives you a structured timeline for every examination milestone. A single exam title — such as <em>Practical Examination DEC-2026</em> or <em>End Semester Exams</em> — can hold either one subject or multiple grouped subjects, with each subject keeping its own exam date, start time, duration, venue, countdown badge, and syllabus checklist.</p>
+
+  <div class="callout callout--tip">
+    <span class="callout__icon" data-icon="check"></span>
+    <div class="callout__body">
+      <span class="callout__title">Single or grouped seamlessly</span>
+      <p>Already scheduled a single-subject exam? Click <strong>+ Add subject</strong> on any exam card (or inside the edit modal) at any time to expand it into a multi-subject group without losing existing checklist progress.</p>
+    </div>
+  </div>
 
   <h2 id="scheduling">Scheduling an exam</h2>
-  <p>When creating an exam, you can record:</p>
+  <p>When creating or editing an exam, you can configure the shared group header plus one or more subject entries:</p>
   <dl class="kv">
-    <dt>Title</dt><dd>e.g. "End Semester Exam - Core Java" or "Computer Networks Practical".</dd>
-    <dt>Subject</dt><dd>Linked subject for automatic code and color tagging.</dd>
-    <dt>Date &amp; Time</dt><dd>Day of the exam and reporting/commencement time.</dd>
-    <dt>Duration</dt><dd>Exam duration in minutes.</dd>
-    <dt>Venue / Hall</dt><dd>Room, hall number, or lab location.</dd>
-    <dt>Notes</dt><dd>Admit card requirements, permitted stationery, or calculator allowances.</dd>
+    <dt>Exam Title</dt><dd>Shared name for the exam or session, e.g. "Practical Examination DEC-2026" or "Mid-Term Assessments".</dd>
+    <dt>Subjects in this exam</dt><dd>Use <strong>+ Add subject</strong> to include multiple subjects under the same title. Collapse or expand individual subject rows while editing.</dd>
+    <dt>Subject link</dt><dd>Tag each entry with a course from <a href="guide-subjects.html">Subjects</a> for automatic color badges and syllabus import.</dd>
+    <dt>Exam Date &amp; shortcuts</dt><dd>Each subject has its own date picker, plus quick <strong>Same day</strong> and <strong>+1 day</strong> buttons relative to the previous subject.</dd>
+    <dt>Start Time</dt><dd>Reporting or exam commencement time for that specific subject.</dd>
+    <dt>Duration (min)</dt><dd>Subject paper or lab duration in minutes (e.g. 120 or 180).</dd>
+    <dt>Venue / Hall</dt><dd>Dedicated room, block, or lab location per subject (e.g. "LAB-2", "Room 204").</dd>
+    <dt>Instructions / Notes</dt><dd>Shared notes across the exam such as hall tickets, lab manuals, or permitted calculators.</dd>
   </dl>
 
-  <h2 id="checklist">Syllabus checklist &amp; preparation</h2>
-  <p>Each exam includes an interactive preparation checklist with granular syllabus scope selection:</p>
+  <h2 id="smart-suggestions">Smart fast-fill suggestions</h2>
+  <p>When filling in a second or subsequent subject under an exam, Study Schedule reads previously entered subjects in the current exam as well as your earlier scheduled exams to help you fill fields in one click:</p>
   <ul>
-    <li><strong>Selective syllabus scope:</strong> When linking a subject, you aren't forced to study the entire curriculum. You can select specific modules or individual topics needed for mid-terms, unit tests, or finals.</li>
-    <li><strong>Bulk controls:</strong> Use <em>Select all</em> or <em>Clear all</em> shortcuts to quickly configure your exam syllabus scope.</li>
-    <li><strong>Automatic checklist generation:</strong> Selected topics are automatically converted into interactive checklist items within the exam card.</li>
-    <li><strong>Custom review items:</strong> Add custom revision topics, lab assignments, or previous year question (PYQ) goals directly alongside imported topics.</li>
-    <li><strong>Live preparation bar:</strong> Check off topics as you revise to watch your preparation progress bar update in real time.</li>
+    <li><strong>Quick-fill bar from previous subject:</strong> Click <strong>Same</strong> to copy the previous subject's start time, duration, and venue, or click <strong>Next slot</strong> to automatically calculate the consecutive start time (<em>previous start time + previous duration</em>) with the same duration and venue.</li>
+    <li><strong>Per-field suggestion chips:</strong> Clickable pills appear directly beneath <strong>Start Time</strong>, <strong>Duration (min)</strong>, and <strong>Venue / Hall</strong> (plus native autocomplete on the Venue input), prioritizing the current exam's earlier entries before recent historical exams.</li>
+  </ul>
+
+  <h2 id="checklist">Syllabus checklist &amp; preparation</h2>
+  <p>Every exam tracks both overall preparation across the whole group and individual preparation per subject:</p>
+  <ul>
+    <li><strong>Per-subject syllabus scope:</strong> When linking a subject, choose specific modules or individual topics inside that subject rather than committing to an entire textbook.</li>
+    <li><strong>Bulk controls &amp; search:</strong> Filter modules/topics by keyword or use <em>Select all</em> / <em>Clear all</em> per subject.</li>
+    <li><strong>Expandable subject checklists:</strong> Inside grouped exam cards, each subject row displays its own progress fraction and <strong>Checklist</strong> drawer so you can tick topics and add custom PYQ or lab notes independently.</li>
+    <li><strong>Overall progress bar:</strong> The exam card totals all checked topics across every subject inside the exam in real time.</li>
   </ul>
 
   <h2 id="dashboard">Dashboard integration</h2>
-  <p>Your upcoming exams automatically display on your <a href="guide-dashboard.html">Dashboard</a> with color-coded urgency tags (Red for &le; 3 days, Amber for &le; 7 days, Accent for longer horizons) so you never get caught off guard by an approaching test.</p>
+  <p>Multi-day grouped exams remain in your upcoming list until their final scheduled subject has passed. Your <a href="guide-dashboard.html">Dashboard</a> highlights the next upcoming subject, its venue, how many additional subjects belong to that exam, and color-coded urgency tags (Red for &le; 3 days, Amber for &le; 7 days, Accent for longer horizons).</p>
 </main>
 </body>
 </html>
