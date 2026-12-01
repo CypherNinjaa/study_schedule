@@ -9,8 +9,11 @@ import {
   computeLivingSnakeSpine,
   createSnakeWorld,
   FRUIT_PALETTE,
+  INSECT_PALETTE,
   stepSnakeWorld,
-  type TrackFruit,
+  type FruitKind,
+  type InsectKind,
+  type TrackItem,
 } from './snakePhysics';
 import {
   bulbHalfWidthAtY,
@@ -150,13 +153,13 @@ export function FocusTimerVisual({
 
 function drawTrackFruit(
   ctx: CanvasRenderingContext2D,
-  fruit: TrackFruit,
+  fruit: TrackItem,
   fx: number,
   fy: number,
   scaleFactor: number,
   isDark: boolean,
 ) {
-  const pal = FRUIT_PALETTE[fruit.kind];
+  const pal = FRUIT_PALETTE[fruit.kind as FruitKind];
   const pop = 0.25 + 0.75 * Math.min(1, fruit.spawnProgress);
   const r = 4.6 * scaleFactor * pop;
 
@@ -234,6 +237,124 @@ function drawTrackFruit(
   ctx.restore();
 }
 
+function drawTrackInsect(
+  ctx: CanvasRenderingContext2D,
+  item: TrackItem,
+  ix: number,
+  iy: number,
+  tangentAngle: number,
+  scaleFactor: number,
+  isDark: boolean,
+  now: number,
+) {
+  const kind = item.kind as InsectKind;
+  const pal = INSECT_PALETTE[kind];
+  const pop = 0.25 + 0.75 * Math.min(1, item.spawnProgress);
+  const s = scaleFactor * pop;
+
+  ctx.save();
+  ctx.translate(ix, iy);
+  ctx.rotate(tangentAngle);
+  ctx.scale(s, s);
+
+  if (kind === 'firefly') {
+    const pulse = 0.7 + 0.3 * Math.sin(now * 0.008 + item.bobPhase);
+    // Warm chartreuse tail lantern glow
+    const glow = ctx.createRadialGradient(-2.8, 0, 0.5, -2.8, 0, 9.5);
+    glow.addColorStop(0, toRgba(pal.glow, (isDark ? 0.65 : 0.45) * pulse));
+    glow.addColorStop(1, toRgba(pal.glow, 0));
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(-2.8, 0, 9.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Fluttering translucent wings
+    const flap = Math.sin(now * 0.028 + item.bobPhase) * 0.35;
+    ctx.fillStyle = toRgba(pal.wing, isDark ? 0.42 : 0.58);
+    for (const side of [-1, 1]) {
+      ctx.save();
+      ctx.rotate(side * (0.65 + flap));
+      ctx.beginPath();
+      ctx.ellipse(-1.4, side * 2.8, 3.6, 1.45, side * -0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Glowing abdomen tip & thorax
+    ctx.fillStyle = pal.accent;
+    ctx.beginPath();
+    ctx.ellipse(-2.3, 0, 2.3, 1.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = pal.body;
+    ctx.beginPath();
+    ctx.ellipse(1.4, 0, 2.2, 1.45, 0, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Ground beetle carapace + 6 legs + copper highlights
+    const glow = ctx.createRadialGradient(0, 0, 1, 0, 0, 8.5);
+    glow.addColorStop(0, toRgba(pal.glow, isDark ? 0.28 : 0.16));
+    glow.addColorStop(1, toRgba(pal.glow, 0));
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(0, 0, 8.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 6 fine legs with tiny scuttle motion
+    const scuttle = Math.sin(now * 0.018 + item.bobPhase) * 0.25;
+    ctx.strokeStyle = isDark ? 'rgba(215, 195, 175, 0.72)' : 'rgba(60, 42, 30, 0.75)';
+    ctx.lineWidth = 0.85;
+    ctx.lineCap = 'round';
+    for (const side of [-1, 1]) {
+      for (let leg = -1; leg <= 1; leg++) {
+        const lx = leg * 2.1;
+        const swing = (leg % 2 === 0 ? 1 : -1) * scuttle;
+        ctx.beginPath();
+        ctx.moveTo(lx, side * 2.0);
+        ctx.lineTo(lx + swing, side * 4.7);
+        ctx.stroke();
+      }
+    }
+
+    // Domed carapace
+    const shellGrad = ctx.createRadialGradient(0.8, -0.8, 0.4, 0, 0, 4.4);
+    shellGrad.addColorStop(0, pal.accent);
+    shellGrad.addColorStop(0.55, pal.wing);
+    shellGrad.addColorStop(1, pal.body);
+    ctx.fillStyle = shellGrad;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 4.1, 2.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Wing seam
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+    ctx.lineWidth = 0.6;
+    ctx.beginPath();
+    ctx.moveTo(-3.9, 0);
+    ctx.lineTo(2.4, 0);
+    ctx.stroke();
+
+    // Tiny head
+    ctx.fillStyle = pal.body;
+    ctx.beginPath();
+    ctx.arc(4.0, 0, 1.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Twin curved antennae
+  ctx.strokeStyle = isDark ? 'rgba(220, 210, 195, 0.65)' : 'rgba(60, 45, 35, 0.7)';
+  ctx.lineWidth = 0.7;
+  ctx.lineCap = 'round';
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(4.2, side * 0.7);
+    ctx.quadraticCurveTo(6.2, side * 1.4, 7.2, side * 2.5);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
 function ZigZagSnakeTimer({
   progress,
   timeText,
@@ -302,7 +423,7 @@ function ZigZagSnakeTimer({
 
       const world = worldRef.current;
       const stepRes = s.reducedMotion
-        ? { ateFruit: false, approachingFruit: false }
+        ? { ateCategory: null, approachingItem: null }
         : stepSnakeWorld({
             world,
             dt,
@@ -343,13 +464,18 @@ function ZigZagSnakeTimer({
         ctx.stroke();
       }
 
-      // 2. Botanical fruits sitting along the open path ahead
-      for (let i = 0; i < world.fruits.length; i++) {
-        const f = world.fruits[i];
-        const bobR = radius + (s.reducedMotion ? 0 : Math.sin(f.bobPhase) * 1.4);
-        const fx = cx + bobR * Math.cos(f.angle);
-        const fy = cy + bobR * Math.sin(f.angle);
-        drawTrackFruit(ctx, f, fx, fy, scaleFactor, palette.isDark);
+      // 2. Botanical fruits (grow) & miniature insects (shrink) on the path ahead
+      for (let i = 0; i < world.items.length; i++) {
+        const item = world.items[i];
+        const bobAmp = item.category === 'insect' ? 2.2 : 1.4;
+        const bobR = radius + (s.reducedMotion ? 0 : Math.sin(item.bobPhase) * bobAmp);
+        const ix = cx + bobR * Math.cos(item.angle);
+        const iy = cy + bobR * Math.sin(item.angle);
+        if (item.category === 'fruit') {
+          drawTrackFruit(ctx, item, ix, iy, scaleFactor, palette.isDark);
+        } else {
+          drawTrackInsect(ctx, item, ix, iy, item.angle + Math.PI / 2, scaleFactor, palette.isDark, now);
+        }
       }
 
       // 3. Juicy bite sparks from recently eaten fruits
@@ -463,16 +589,17 @@ function ZigZagSnakeTimer({
         ctx.translate(head.x, head.y);
         ctx.rotate(head.tangentAngle);
 
-        const lungeScale = 1 + world.biteGlow * 0.18;
+        const lungeScale = 1 + world.biteGlow * 0.18 - world.shrinkPulse * 0.08;
         const headScale = Math.max(0.95, s.strokeWidth / 9) * lungeScale;
         ctx.scale(headScale, headScale);
 
-        // Eager forked crimson tongue flick (triggers near fruits or periodically while walking)
+        // Eager forked crimson tongue flick (triggers near fruits/insects or periodically while walking)
         if (s.running && !s.reducedMotion) {
           const cycle = (now % 2800) / 2800;
-          const activeFlick = stepRes.approachingFruit || world.biteGlow > 0.2 || cycle < 0.26;
+          const isNear = stepRes.approachingItem !== null;
+          const activeFlick = isNear || world.biteGlow > 0.2 || cycle < 0.26;
           if (activeFlick) {
-            const ext = stepRes.approachingFruit
+            const ext = isNear
               ? 0.55 + 0.45 * Math.sin(now * 0.022)
               : Math.sin((cycle / 0.26) * Math.PI);
             const tipX = 7.4 + Math.max(0, ext) * 5.6;

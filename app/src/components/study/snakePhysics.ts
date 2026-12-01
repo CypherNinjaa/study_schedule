@@ -1,8 +1,17 @@
 import type { SnakeSpinePoint } from './timerMath';
 
 export type FruitKind = 'apple' | 'citrus' | 'berry' | 'pear';
+export type InsectKind = 'beetle' | 'firefly';
+export type TrackItemCategory = 'fruit' | 'insect';
+export type TrackItemKind = FruitKind | InsectKind;
 
 export const FRUIT_KINDS: readonly FruitKind[] = ['apple', 'citrus', 'berry', 'pear'];
+export const INSECT_KINDS: readonly InsectKind[] = ['beetle', 'firefly'];
+
+export const FRUIT_GROWTH_FRACTION = 0.055;
+export const INSECT_SHRINK_FRACTION = 0.052;
+export const MIN_SPAN_FRACTION = 0.12;
+export const MAX_SPAN_FRACTION = 0.96;
 
 export const FRUIT_PALETTE: Record<
   FruitKind,
@@ -34,10 +43,29 @@ export const FRUIT_PALETTE: Record<
   },
 };
 
-export interface TrackFruit {
+export const INSECT_PALETTE: Record<
+  InsectKind,
+  { body: string; accent: string; wing: string; glow: string }
+> = {
+  beetle: {
+    body: '#3b2c25',
+    accent: '#d97736',
+    wing: '#7a4d32',
+    glow: '#f0944d',
+  },
+  firefly: {
+    body: '#2a2d36',
+    accent: '#b8e356',
+    wing: '#d8e4f2',
+    glow: '#c8f55b',
+  },
+};
+
+export interface TrackItem {
   id: number;
   angle: number;
-  kind: FruitKind;
+  category: TrackItemCategory;
+  kind: TrackItemKind;
   spawnProgress: number;
   bobPhase: number;
 }
@@ -62,13 +90,16 @@ export interface EatSpark {
 
 export interface SnakeWorldState {
   headAngle: number;
+  targetSpanFraction: number;
   bodySpan: number;
   fruitsEaten: number;
-  fruits: TrackFruit[];
+  insectsEaten: number;
+  items: TrackItem[];
   bulges: SwallowBulge[];
   sparks: EatSpark[];
   biteGlow: number;
-  nextFruitId: number;
+  shrinkPulse: number;
+  nextItemId: number;
   slitherPhase: number;
 }
 
@@ -80,6 +111,41 @@ export function normalizeAngle(rad: number): number {
 
 export function forwardArcDistance(from: number, to: number): number {
   return normalizeAngle(to - from);
+}
+
+/**
+ * Target equilibrium size along the session timeline:
+ * starts at ~18% of the ring and converges cleanly to 96% (full circle) at progress=1.
+ */
+export function idealSnakeSpanFraction(progress: number): number {
+  const clamped = Math.min(1, Math.max(0, progress));
+  return 0.18 + clamped * (MAX_SPAN_FRACTION - 0.18);
+}
+
+/**
+ * Decides whether the next item spawned on the circular track should be a
+ * fruit (grows snake) or an insect (shrinks snake) to maintain homeostatic balance.
+ */
+export function chooseNextItemCategory(params: {
+  targetSpanFraction: number;
+  queuedItems: readonly TrackItem[];
+  progress: number;
+  rng?: () => number;
+}): TrackItemCategory {
+  const { targetSpanFraction, queuedItems, progress, rng = Math.random } = params;
+  if (progress >= 0.9) return 'fruit';
+
+  let projected = targetSpanFraction;
+  for (const item of queuedItems) {
+    projected += item.category === 'fruit' ? FRUIT_GROWTH_FRACTION : -INSECT_SHRINK_FRACTION;
+  }
+
+  const ideal = idealSnakeSpanFraction(progress);
+  const delta = projected - ideal;
+
+  if (delta > 0.032) return 'insect';
+  if (delta < -0.032) return 'fruit';
+  return rng() < 0.55 ? 'fruit' : 'insect';
 }
 
 function createSparkPool(count = 24): EatSpark[] {
@@ -96,22 +162,22 @@ function createSparkPool(count = 24): EatSpark[] {
   }));
 }
 
-export function spawnFruitInOpenArc(
+export function spawnItemInOpenArc(
   world: SnakeWorldState,
+  progress = 0,
   rng: () => number = Math.random,
-): TrackFruit | null {
-  const openArc = Math.max(0.25, TAU - world.bodySpan);
+): TrackItem | null {
+  const openArc = Math.max(0.24, TAU - world.bodySpan);
   const margin = Math.min(0.42, openArc * 0.2);
   const usable = Math.max(0.08, openArc - margin * 2);
 
   let chosenAngle = normalizeAngle(world.headAngle + margin + rng() * usable);
-  // Pick the best of 5 candidates that avoids sitting too close to an existing fruit
   let bestMinSep = -1;
   for (let attempt = 0; attempt < 5; attempt++) {
     const cand = normalizeAngle(world.headAngle + margin + rng() * usable);
     let minSep = TAU;
-    for (const f of world.fruits) {
-      const diff = Math.abs(normalizeAngle(cand - f.angle));
+    for (const item of world.items) {
+      const diff = Math.abs(normalizeAngle(cand - item.angle));
       const sep = Math.min(diff, TAU - diff);
       if (sep < minSep) minSep = sep;
     }
@@ -121,36 +187,51 @@ export function spawnFruitInOpenArc(
     }
   }
 
-  const kind = FRUIT_KINDS[Math.floor(rng() * FRUIT_KINDS.length) % FRUIT_KINDS.length];
-  const fruit: TrackFruit = {
-    id: world.nextFruitId++,
+  const category = chooseNextItemCategory({
+    targetSpanFraction: world.targetSpanFraction,
+    queuedItems: world.items,
+    progress,
+    rng,
+  });
+
+  const kind: TrackItemKind =
+    category === 'fruit'
+      ? FRUIT_KINDS[Math.floor(rng() * FRUIT_KINDS.length) % FRUIT_KINDS.length]
+      : INSECT_KINDS[Math.floor(rng() * INSECT_KINDS.length) % INSECT_KINDS.length];
+
+  const item: TrackItem = {
+    id: world.nextItemId++,
     angle: chosenAngle,
+    category,
     kind,
     spawnProgress: 0,
     bobPhase: rng() * TAU,
   };
-  world.fruits.push(fruit);
-  return fruit;
+  world.items.push(item);
+  return item;
 }
 
 export function createSnakeWorld(
   initialProgress = 0,
   rng: () => number = Math.random,
 ): SnakeWorldState {
-  const clamped = Math.min(1, Math.max(0, initialProgress));
+  const startFrac = idealSnakeSpanFraction(initialProgress);
   const world: SnakeWorldState = {
     headAngle: -Math.PI / 2,
-    bodySpan: (0.18 + clamped * 0.34) * TAU,
+    targetSpanFraction: startFrac,
+    bodySpan: startFrac * TAU,
     fruitsEaten: 0,
-    fruits: [],
+    insectsEaten: 0,
+    items: [],
     bulges: [],
     sparks: createSparkPool(24),
     biteGlow: 0,
-    nextFruitId: 1,
+    shrinkPulse: 0,
+    nextItemId: 1,
     slitherPhase: 0,
   };
-  spawnFruitInOpenArc(world, rng);
-  spawnFruitInOpenArc(world, rng);
+  spawnItemInOpenArc(world, initialProgress, rng);
+  spawnItemInOpenArc(world, initialProgress, rng);
   return world;
 }
 
@@ -163,7 +244,7 @@ export function stepSnakeWorld(params: {
   cy: number;
   radius: number;
   rng?: () => number;
-}): { ateFruit: boolean; approachingFruit: boolean } {
+}): { ateCategory: TrackItemCategory | null; approachingItem: TrackItemCategory | null } {
   const { world, dt, progress, running, cx, cy, radius, rng = Math.random } = params;
   const clampedProgress = Math.min(1, Math.max(0, progress));
 
@@ -178,14 +259,12 @@ export function stepSnakeWorld(params: {
 
   const stepArc = Math.max(0, world.headAngle - prevHead);
 
-  // Target body span grows visibly with eaten fruits + session progress
-  const fruitGrowth = Math.min(0.42, world.fruitsEaten * 0.038);
-  const targetSpan = Math.min(0.84, 0.18 + fruitGrowth + clampedProgress * 0.34) * TAU;
-  world.bodySpan += (targetSpan - world.bodySpan) * Math.min(1, dt * 3.2);
-
-  // Decay bite glow
+  // Decay pulses
   if (world.biteGlow > 0) {
     world.biteGlow = Math.max(0, world.biteGlow - dt * 2.8);
+  }
+  if (world.shrinkPulse > 0) {
+    world.shrinkPulse = Math.max(0, world.shrinkPulse - dt * 2.6);
   }
 
   // Advance swallow bulges down the snake body
@@ -213,30 +292,61 @@ export function stepSnakeWorld(params: {
     sp.vy *= Math.max(0, 1 - 3.5 * dt);
   }
 
-  // Update fruits & check eating collision
-  let ateFruit = false;
-  let approachingFruit = false;
+  // Near final stretch, clear remaining insects so the snake finishes cleanly on a full circle
+  if (clampedProgress >= 0.94) {
+    for (let i = world.items.length - 1; i >= 0; i--) {
+      if (world.items[i].category === 'insect') {
+        world.items.splice(i, 1);
+      }
+    }
+  }
 
-  for (let i = world.fruits.length - 1; i >= 0; i--) {
-    const fruit = world.fruits[i];
-    fruit.spawnProgress = Math.min(1, fruit.spawnProgress + dt * 3.5);
-    fruit.bobPhase += dt * 2.6;
+  // Update items & check eating collisions
+  let ateCategory: TrackItemCategory | null = null;
+  let approachingItem: TrackItemCategory | null = null;
+
+  for (let i = world.items.length - 1; i >= 0; i--) {
+    const item = world.items[i];
+    item.spawnProgress = Math.min(1, item.spawnProgress + dt * 3.5);
+    item.bobPhase += dt * (item.category === 'insect' ? 4.4 : 2.6);
 
     if (running) {
-      const distBefore = forwardArcDistance(prevHead, fruit.angle);
-      const distAfter = forwardArcDistance(world.headAngle, fruit.angle);
+      const distBefore = forwardArcDistance(prevHead, item.angle);
+      const distAfter = forwardArcDistance(world.headAngle, item.angle);
       const passedDuringStep = distBefore <= stepArc + 0.095;
 
       if (passedDuringStep || distAfter < 0.085) {
-        ateFruit = true;
-        world.fruitsEaten += 1;
-        world.biteGlow = 1;
-        world.bulges.push({ tFromHead: 0, strength: 1 });
+        ateCategory = item.category;
 
-        // Emit fruit juice/seed spark droplets at bite location
-        const fx = cx + radius * Math.cos(fruit.angle);
-        const fy = cy + radius * Math.sin(fruit.angle);
-        const palette = FRUIT_PALETTE[fruit.kind];
+        if (item.category === 'fruit') {
+          world.fruitsEaten += 1;
+          world.biteGlow = 1;
+          world.bulges.push({ tFromHead: 0, strength: 1 });
+          world.targetSpanFraction = Math.min(
+            MAX_SPAN_FRACTION,
+            world.targetSpanFraction + FRUIT_GROWTH_FRACTION,
+          );
+        } else {
+          world.insectsEaten += 1;
+          world.shrinkPulse = 1;
+          world.targetSpanFraction = Math.max(
+            MIN_SPAN_FRACTION,
+            world.targetSpanFraction - INSECT_SHRINK_FRACTION,
+          );
+        }
+
+        // Emit tinted particle sparks at collision point
+        const fx = cx + radius * Math.cos(item.angle);
+        const fy = cy + radius * Math.sin(item.angle);
+        const primary =
+          item.category === 'fruit'
+            ? FRUIT_PALETTE[item.kind as FruitKind].fill
+            : INSECT_PALETTE[item.kind as InsectKind].accent;
+        const secondary =
+          item.category === 'fruit'
+            ? FRUIT_PALETTE[item.kind as FruitKind].highlight
+            : INSECT_PALETTE[item.kind as InsectKind].glow;
+
         let spawned = 0;
         for (let k = 0; k < world.sparks.length && spawned < 7; k++) {
           const sp = world.sparks[k];
@@ -248,26 +358,40 @@ export function stepSnakeWorld(params: {
           sp.y = fy;
           sp.vx = Math.cos(a) * spd;
           sp.vy = Math.sin(a) * spd;
-          sp.radius = 1.2 + rng() * 1.4;
-          sp.color = spawned % 2 === 0 ? palette.fill : palette.highlight;
+          sp.radius = 1.15 + rng() * 1.35;
+          sp.color = spawned % 2 === 0 ? primary : secondary;
           sp.life = 0;
           sp.maxLife = 0.42 + rng() * 0.24;
           spawned++;
         }
 
-        world.fruits.splice(i, 1);
+        world.items.splice(i, 1);
       } else if (distAfter < 0.42) {
-        approachingFruit = true;
+        approachingItem = item.category;
       }
     }
   }
 
-  // Keep 2 botanical fruits available on the circular path
-  while (world.fruits.length < 2) {
-    spawnFruitInOpenArc(world, rng);
+  // Final-stretch convergence guarantee: at completion the snake always fills the full circle cleanly
+  if (clampedProgress >= 0.90) {
+    const ideal = idealSnakeSpanFraction(clampedProgress);
+    if (world.targetSpanFraction < ideal) {
+      world.targetSpanFraction += (ideal - world.targetSpanFraction) * Math.min(1, dt * 4.5);
+    }
   }
 
-  return { ateFruit, approachingFruit };
+  // Smoothly animate visible bodySpan toward current dynamic targetSpanFraction
+  const desiredSpan = world.targetSpanFraction * TAU;
+  world.bodySpan += (desiredSpan - world.bodySpan) * Math.min(1, dt * 4.2);
+
+  // Maintain 2 items in open track ahead until final circle completion
+  if (clampedProgress < 0.96) {
+    while (world.items.length < 2) {
+      spawnItemInOpenArc(world, clampedProgress, rng);
+    }
+  }
+
+  return { ateCategory, approachingItem };
 }
 
 export function computeLivingSnakeSpine(params: {
@@ -291,7 +415,7 @@ export function computeLivingSnakeSpine(params: {
     bodySpan,
     slitherPhase,
     bulges,
-    segmentCount = 92,
+    segmentCount = 96,
     waveAmplitude = 7.2,
     waveCycles = 12,
     maxHalfWidth = 5.5,
@@ -316,7 +440,6 @@ export function computeLivingSnakeSpine(params: {
       thicknessRatio = 0.82 - ((t - 0.85) / 0.15) * 0.1;
     }
 
-    // Add peristaltic swallow bulge thickness near recently eaten fruits
     const distFromHead = 1 - t;
     let bulgeBoost = 1;
     for (let b = 0; b < bulges.length; b++) {
