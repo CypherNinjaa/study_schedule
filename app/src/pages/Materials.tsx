@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   Copy,
   Download,
@@ -25,16 +25,29 @@ import { useData } from '@/hooks/useMetrics';
 import { useFeedbackStore } from '@/store/useFeedbackStore';
 import { Card, PageHeader, StatCard } from '@/components/ui/Primitives';
 import { Modal } from '@/components/ui/Modal';
+import { FolderExplorer } from '@/components/materials/FolderExplorer';
+import { OpenWithModal, type OpenWithTarget } from '@/components/materials/OpenWithModal';
 import { confirmAction } from '@/utils/confirm';
 import { formatDateShort } from '@/utils/date';
 import { cn } from '@/utils/misc';
 import {
   deleteMaterialHandle,
   getMaterialHandle,
-  openMaterialFileHandle,
+  isDirectoryPickerSupported,
+  openFileHandleInBrowser,
+  pickMaterialDirectory,
   pickMaterialFile,
+  saveMaterialDirectoryHandle,
   saveMaterialHandle,
+  type FSDirectoryHandle,
+  type FSFileHandle,
 } from '@/services/fileStorage';
+import {
+  classifyFileExtension,
+  formatFileSize,
+  joinLocalPath,
+  stripFileExtension,
+} from '@/services/materialUtils';
 
 const TYPE_CONFIG: Record<MaterialType, { label: string; icon: typeof FileText; color: string }> = {
   pdf: { label: 'PDF Document', icon: FileText, color: '#ef4444' },
@@ -42,21 +55,21 @@ const TYPE_CONFIG: Record<MaterialType, { label: string; icon: typeof FileText; 
   audio: { label: 'Audio / Podcast', icon: Music, color: '#a855f7' },
   image: { label: 'Diagram / Image', icon: ImageIcon, color: '#0ea5e9' },
   link: { label: 'Web Link', icon: LinkIcon, color: '#10b981' },
-  folder: { label: 'Folder Path', icon: Folder, color: '#f59e0b' },
+  folder: { label: 'Folder', icon: Folder, color: '#f59e0b' },
   other: { label: 'Other File', icon: File, color: '#64748b' },
 };
 
-function formatBytes(bytes?: number): string {
-  if (!bytes || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+function getMaterialBadgeLabel(m: StudyMaterial): string {
+  if (m.type === 'folder') {
+    return m.fileHandleKey ? 'Linked Folder' : 'Folder Path';
+  }
+  return (TYPE_CONFIG[m.type] || TYPE_CONFIG.other).label;
 }
 
 export function Materials() {
   const data = useData();
   const toast = useFeedbackStore((s) => s.toast);
-  const materials = data.studyMaterials || [];
+  const materials = useMemo(() => data.studyMaterials ?? [], [data.studyMaterials]);
 
   const [search, setSearch] = useState('');
   const [selectedSubject, setSelectedSubject] = useState('');
@@ -64,6 +77,14 @@ export function Materials() {
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<StudyMaterial | null>(null);
+  const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
+  const [selectedMaterialId, setSelectedMaterialId] = useState<string | null>(null);
+  const [openWithTarget, setOpenWithTarget] = useState<OpenWithTarget | null>(null);
+
+  const activeFolder = useMemo(
+    () => materials.find((m) => m.id === activeFolderId) ?? null,
+    [materials, activeFolderId],
+  );
 
   const filtered = useMemo(() => {
     return materials.filter((m) => {
@@ -84,6 +105,11 @@ export function Materials() {
   const handleOpenMaterial = async (m: StudyMaterial) => {
     recordMaterialOpened(m.id);
 
+    if (m.type === 'folder') {
+      setActiveFolderId(m.id);
+      return;
+    }
+
     if (m.type === 'link' && m.url) {
       window.open(m.url, '_blank', 'noopener,noreferrer');
       return;
@@ -92,12 +118,34 @@ export function Materials() {
     if (m.fileHandleKey) {
       const handle = await getMaterialHandle(m.fileHandleKey);
       if (handle) {
-        const success = await openMaterialFileHandle(handle);
-        if (success) return;
+        const fileName = m.fileName || handle.name;
+        const cls = classifyFileExtension(fileName);
+        if (cls.defaultAction === 'browser') {
+          const success = await openFileHandleInBrowser(handle);
+          if (success) return;
+        }
+        setOpenWithTarget({
+          fileName,
+          fileSize: m.fileSize,
+          handle,
+          fullPath: m.filePath || null,
+        });
+        return;
       }
     }
 
     if (m.filePath) {
+      const targetName = m.fileName || m.filePath.split(/[\\/]/).pop() || m.title;
+      const cls = classifyFileExtension(targetName);
+      if (cls.defaultAction === 'ask-app') {
+        setOpenWithTarget({
+          fileName: targetName,
+          fileSize: m.fileSize,
+          handle: null,
+          fullPath: m.filePath,
+        });
+        return;
+      }
       try {
         await navigator.clipboard.writeText(m.filePath);
         toast({
@@ -122,6 +170,63 @@ export function Materials() {
     });
   };
 
+  const handleLinkFolderForMaterial = useCallback(
+    async (folderMat: StudyMaterial): Promise<FSDirectoryHandle | null> => {
+      const dir = await pickMaterialDirectory();
+      if (!dir) return null;
+
+      const key = `dir-${Date.now()}`;
+      await saveMaterialDirectoryHandle(key, dir);
+      if (folderMat.fileHandleKey && folderMat.fileHandleKey !== key) {
+        await deleteMaterialHandle(folderMat.fileHandleKey);
+      }
+      updateMaterial(folderMat.id, {
+        fileHandleKey: key,
+        fileName: dir.name,
+      });
+      toast({
+        kind: 'success',
+        title: 'Folder linked',
+        message: `Connected "${dir.name}" for in-app browsing.`,
+      });
+      return dir;
+    },
+    [toast],
+  );
+
+  const handlePinNestedFile = useCallback(
+    async (
+      folderMat: StudyMaterial,
+      fileHandle: FSFileHandle,
+      fileMeta: { name: string; size?: number },
+      relativeSegments: string[],
+    ) => {
+      const key = `mat-${Date.now()}`;
+      await saveMaterialHandle(key, fileHandle);
+      const cls = classifyFileExtension(fileMeta.name);
+      const joinedPath = joinLocalPath(folderMat.filePath, [...relativeSegments, fileMeta.name]);
+
+      addMaterial({
+        title: stripFileExtension(fileMeta.name) || fileMeta.name,
+        description: `Pinned from ${folderMat.title}`,
+        type: cls.materialType,
+        subjectId: folderMat.subjectId,
+        topicId: null,
+        tags: [...folderMat.tags],
+        fileHandleKey: key,
+        fileName: fileMeta.name,
+        fileSize: fileMeta.size,
+        filePath: joinedPath ?? undefined,
+      });
+      toast({
+        kind: 'success',
+        title: 'Pinned to Materials',
+        message: fileMeta.name,
+      });
+    },
+    [toast],
+  );
+
   const handleCopy = (m: StudyMaterial) => {
     const text = m.url || m.filePath || m.fileName || m.title;
     if (!text) return;
@@ -139,6 +244,9 @@ export function Materials() {
         if (m.fileHandleKey) {
           await deleteMaterialHandle(m.fileHandleKey);
         }
+        if (activeFolderId === m.id) {
+          setActiveFolderId(null);
+        }
         deleteMaterial(m.id);
       },
     });
@@ -148,7 +256,11 @@ export function Materials() {
     <div className="animate-fade-in space-y-4">
       <PageHeader
         title="Study Materials"
-        subtitle={`${materials.length} resources across your subjects`}
+        subtitle={
+          activeFolder
+            ? `Browsing folder "${activeFolder.title}"`
+            : `${materials.length} resources across your subjects`
+        }
         action={
           <button
             type="button"
@@ -160,157 +272,175 @@ export function Materials() {
         }
       />
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        <StatCard
-          icon={<FolderOpen size={18} />}
-          label="Total materials"
-          value={materials.length}
-          hint="Notes, PDFs, videos, links"
+      {activeFolder ? (
+        <FolderExplorer
+          material={activeFolder}
+          onBack={() => setActiveFolderId(null)}
+          onOpenWith={(target) => setOpenWithTarget(target)}
+          onPinFile={(fileHandle, fileMeta, rel) =>
+            handlePinNestedFile(activeFolder, fileHandle, fileMeta, rel)
+          }
+          onLinkFolder={handleLinkFolderForMaterial}
         />
-        <StatCard
-          icon={<FileText size={18} />}
-          label="PDFs & documents"
-          value={materials.filter((m) => m.type === 'pdf' || m.type === 'other').length}
-          hint="Readings & slides"
-          tone="var(--c-study)"
-        />
-        <StatCard
-          icon={<Video size={18} />}
-          label="Media & links"
-          value={materials.filter((m) => m.type === 'video' || m.type === 'link').length}
-          hint="Lectures & bookmarks"
-          tone="var(--c-code)"
-        />
-      </div>
-
-      {/* Filter and search bar */}
-      <Card className="p-3">
-        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-          <div className="flex flex-1 flex-wrap items-center gap-2">
-            <div className="relative min-w-[200px] flex-1 max-w-xs">
-              <Search
-                size={14}
-                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted"
-              />
-              <input
-                type="text"
-                placeholder="Search materials, tags..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className="input input-sm pl-8 text-xs"
-              />
-            </div>
-
-            <select
-              className="input input-sm text-xs w-auto"
-              value={selectedSubject}
-              onChange={(e) => setSelectedSubject(e.target.value)}
-            >
-              <option value="">All Subjects</option>
-              {data.subjects
-                .filter((s) => !s.archived)
-                .map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.code} · {s.name}
-                  </option>
-                ))}
-            </select>
-
-            <select
-              className="input input-sm text-xs w-auto"
-              value={selectedType}
-              onChange={(e) => setSelectedType(e.target.value)}
-            >
-              <option value="all">All Types</option>
-              <option value="pdf">PDFs</option>
-              <option value="video">Videos</option>
-              <option value="audio">Audio</option>
-              <option value="image">Images</option>
-              <option value="link">Web Links</option>
-              <option value="folder">Folders</option>
-              <option value="other">Other</option>
-            </select>
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0 border-t border-line pt-2 md:border-t-0 md:pt-0">
-            <button
-              type="button"
-              className={cn(
-                'btn-icon h-8 w-8',
-                viewMode === 'grid' ? 'bg-accent-soft text-accent' : 'text-muted',
-              )}
-              onClick={() => setViewMode('grid')}
-              title="Grid view"
-            >
-              <Grid size={15} />
-            </button>
-            <button
-              type="button"
-              className={cn(
-                'btn-icon h-8 w-8',
-                viewMode === 'list' ? 'bg-accent-soft text-accent' : 'text-muted',
-              )}
-              onClick={() => setViewMode('list')}
-              title="List view"
-            >
-              <LayoutList size={15} />
-            </button>
-          </div>
-        </div>
-      </Card>
-
-      {/* Materials display */}
-      {filtered.length === 0 ? (
-        <Card>
-          <div className="flex flex-col items-center justify-center p-8 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-full bg-accent-soft text-accent">
-              <FolderOpen size={24} />
-            </div>
-            <p className="mt-3 text-base font-semibold text-ink">
-              {materials.length === 0 ? 'No study materials yet' : 'No matching materials found'}
-            </p>
-            <p className="mt-1 max-w-sm text-xs text-muted">
-              {materials.length === 0
-                ? 'Attach your lecture notes, reference PDFs, video playlists, and book links to organize your study assets.'
-                : 'Try adjusting your search query or subject filters.'}
-            </p>
-            {materials.length === 0 && (
-              <button
-                type="button"
-                className="btn-primary btn-sm mt-4 gap-1.5"
-                onClick={() => setCreating(true)}
-              >
-                <Plus size={15} /> Add first material
-              </button>
-            )}
-          </div>
-        </Card>
-      ) : viewMode === 'grid' ? (
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {filtered.map((mat) => (
-            <MaterialGridCard
-              key={mat.id}
-              material={mat}
-              onOpen={() => handleOpenMaterial(mat)}
-              onCopy={() => handleCopy(mat)}
-              onEdit={() => setEditing(mat)}
-              onDelete={() => handleDelete(mat)}
-            />
-          ))}
-        </div>
       ) : (
-        <Card className="divide-y divide-line overflow-hidden">
-          {filtered.map((mat) => (
-            <MaterialListRow
-              key={mat.id}
-              material={mat}
-              onOpen={() => handleOpenMaterial(mat)}
-              onCopy={() => handleCopy(mat)}
-              onEdit={() => setEditing(mat)}
-              onDelete={() => handleDelete(mat)}
+        <>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <StatCard
+              icon={<FolderOpen size={18} />}
+              label="Total materials"
+              value={materials.length}
+              hint="Notes, PDFs, folders, links"
             />
-          ))}
-        </Card>
+            <StatCard
+              icon={<FileText size={18} />}
+              label="PDFs & documents"
+              value={materials.filter((m) => m.type === 'pdf' || m.type === 'other').length}
+              hint="Readings & slides"
+              tone="var(--c-study)"
+            />
+            <StatCard
+              icon={<Video size={18} />}
+              label="Media & links"
+              value={materials.filter((m) => m.type === 'video' || m.type === 'link').length}
+              hint="Lectures & bookmarks"
+              tone="var(--c-code)"
+            />
+          </div>
+
+          {/* Filter and search bar */}
+          <Card className="p-3">
+            <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+              <div className="flex flex-1 flex-wrap items-center gap-2">
+                <div className="relative min-w-[200px] flex-1 max-w-xs">
+                  <Search
+                    size={14}
+                    className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Search materials, tags..."
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    className="input input-sm pl-8 text-xs"
+                  />
+                </div>
+
+                <select
+                  className="input input-sm text-xs w-auto"
+                  value={selectedSubject}
+                  onChange={(e) => setSelectedSubject(e.target.value)}
+                >
+                  <option value="">All Subjects</option>
+                  {data.subjects
+                    .filter((s) => !s.archived)
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.code} · {s.name}
+                      </option>
+                    ))}
+                </select>
+
+                <select
+                  className="input input-sm text-xs w-auto"
+                  value={selectedType}
+                  onChange={(e) => setSelectedType(e.target.value)}
+                >
+                  <option value="all">All Types</option>
+                  <option value="pdf">PDFs</option>
+                  <option value="video">Videos</option>
+                  <option value="audio">Audio</option>
+                  <option value="image">Images</option>
+                  <option value="link">Web Links</option>
+                  <option value="folder">Folders</option>
+                  <option value="other">Other</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1 shrink-0 border-t border-line pt-2 md:border-t-0 md:pt-0">
+                <button
+                  type="button"
+                  className={cn(
+                    'btn-icon h-8 w-8',
+                    viewMode === 'grid' ? 'bg-accent-soft text-accent' : 'text-muted',
+                  )}
+                  onClick={() => setViewMode('grid')}
+                  title="Grid view"
+                >
+                  <Grid size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={cn(
+                    'btn-icon h-8 w-8',
+                    viewMode === 'list' ? 'bg-accent-soft text-accent' : 'text-muted',
+                  )}
+                  onClick={() => setViewMode('list')}
+                  title="List view"
+                >
+                  <LayoutList size={15} />
+                </button>
+              </div>
+            </div>
+          </Card>
+
+          {/* Materials display */}
+          {filtered.length === 0 ? (
+            <Card>
+              <div className="flex flex-col items-center justify-center p-8 text-center">
+                <div className="flex h-12 w-12 items-center justify-center rounded-full bg-accent-soft text-accent">
+                  <FolderOpen size={24} />
+                </div>
+                <p className="mt-3 text-base font-semibold text-ink">
+                  {materials.length === 0 ? 'No study materials yet' : 'No matching materials found'}
+                </p>
+                <p className="mt-1 max-w-sm text-xs text-muted">
+                  {materials.length === 0
+                    ? 'Link study folders, lecture PDFs, slides, videos, and bookmarks to browse and open them right from StudyOS.'
+                    : 'Try adjusting your search query or subject filters.'}
+                </p>
+                {materials.length === 0 && (
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm mt-4 gap-1.5"
+                    onClick={() => setCreating(true)}
+                  >
+                    <Plus size={15} /> Add first material
+                  </button>
+                )}
+              </div>
+            </Card>
+          ) : viewMode === 'grid' ? (
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {filtered.map((mat) => (
+                <MaterialGridCard
+                  key={mat.id}
+                  material={mat}
+                  selected={selectedMaterialId === mat.id}
+                  onSelect={() => setSelectedMaterialId(mat.id)}
+                  onOpen={() => void handleOpenMaterial(mat)}
+                  onCopy={() => handleCopy(mat)}
+                  onEdit={() => setEditing(mat)}
+                  onDelete={() => handleDelete(mat)}
+                />
+              ))}
+            </div>
+          ) : (
+            <Card className="divide-y divide-line overflow-hidden">
+              {filtered.map((mat) => (
+                <MaterialListRow
+                  key={mat.id}
+                  material={mat}
+                  selected={selectedMaterialId === mat.id}
+                  onSelect={() => setSelectedMaterialId(mat.id)}
+                  onOpen={() => void handleOpenMaterial(mat)}
+                  onCopy={() => handleCopy(mat)}
+                  onEdit={() => setEditing(mat)}
+                  onDelete={() => handleDelete(mat)}
+                />
+              ))}
+            </Card>
+          )}
+        </>
       )}
 
       {(creating || editing) && (
@@ -322,6 +452,8 @@ export function Materials() {
           }}
         />
       )}
+
+      <OpenWithModal target={openWithTarget} onClose={() => setOpenWithTarget(null)} />
     </div>
   );
 }
@@ -332,12 +464,16 @@ export function Materials() {
 
 function MaterialGridCard({
   material: m,
+  selected,
+  onSelect,
   onOpen,
   onCopy,
   onEdit,
   onDelete,
 }: {
   material: StudyMaterial;
+  selected: boolean;
+  onSelect: () => void;
   onOpen: () => void;
   onCopy: () => void;
   onEdit: () => void;
@@ -347,9 +483,23 @@ function MaterialGridCard({
   const subject = data.subjects.find((s) => s.id === m.subjectId);
   const cfg = TYPE_CONFIG[m.type] || TYPE_CONFIG.other;
   const Icon = cfg.icon;
+  const isFolder = m.type === 'folder';
 
   return (
-    <Card className="flex flex-col justify-between p-4 transition-all hover:border-accent/40">
+    <Card
+      onClick={onSelect}
+      onDoubleClick={(e) => {
+        if ((e.target as HTMLElement).closest('button')) return;
+        onOpen();
+      }}
+      title={isFolder ? 'Double-click to open folder contents' : 'Double-click to open'}
+      className={cn(
+        'flex flex-col justify-between p-4 transition-all cursor-pointer select-none',
+        selected
+          ? 'border-accent/60 ring-1 ring-accent/40 bg-accent-soft/15'
+          : 'hover:border-accent/40',
+      )}
+    >
       <div className="space-y-2.5">
         <div className="flex items-start justify-between gap-2">
           <div
@@ -409,9 +559,9 @@ function MaterialGridCard({
               {subject.code}
             </span>
           )}
-          <span className="chip text-[10px]">{cfg.label}</span>
+          <span className="chip text-[10px]">{getMaterialBadgeLabel(m)}</span>
           {m.fileSize && m.fileSize > 0 && (
-            <span className="chip text-[10px] tabular">{formatBytes(m.fileSize)}</span>
+            <span className="chip text-[10px] tabular">{formatFileSize(m.fileSize)}</span>
           )}
         </div>
 
@@ -426,17 +576,27 @@ function MaterialGridCard({
         )}
       </div>
 
-      <div className="mt-4 pt-3 border-t border-line/60 flex items-center justify-between">
-        <span className="text-[10px] text-faint">
-          {m.lastOpenedAt ? `Opened ${formatDateShort(m.lastOpenedAt.slice(0, 10))}` : 'Not opened yet'}
+      <div className="mt-4 pt-3 border-t border-line/60 flex items-center justify-between gap-2">
+        <span className="text-[10px] text-faint truncate">
+          {m.lastOpenedAt
+            ? `Opened ${formatDateShort(m.lastOpenedAt.slice(0, 10))}`
+            : isFolder
+              ? 'Double-click to browse'
+              : 'Not opened yet'}
         </span>
         <button
           type="button"
-          className="btn-outline btn-xs gap-1 font-medium text-accent border-accent/40 hover:bg-accent-soft"
+          className="btn-outline btn-xs gap-1 font-medium text-accent border-accent/40 hover:bg-accent-soft shrink-0"
           onClick={onOpen}
         >
-          {m.type === 'link' ? <ExternalLink size={12} /> : <Download size={12} />}
-          Open
+          {isFolder ? (
+            <FolderOpen size={12} />
+          ) : m.type === 'link' ? (
+            <ExternalLink size={12} />
+          ) : (
+            <Download size={12} />
+          )}
+          {isFolder ? 'Browse' : 'Open'}
         </button>
       </div>
     </Card>
@@ -449,12 +609,16 @@ function MaterialGridCard({
 
 function MaterialListRow({
   material: m,
+  selected,
+  onSelect,
   onOpen,
   onCopy,
   onEdit,
   onDelete,
 }: {
   material: StudyMaterial;
+  selected: boolean;
+  onSelect: () => void;
   onOpen: () => void;
   onCopy: () => void;
   onEdit: () => void;
@@ -464,9 +628,21 @@ function MaterialListRow({
   const subject = data.subjects.find((s) => s.id === m.subjectId);
   const cfg = TYPE_CONFIG[m.type] || TYPE_CONFIG.other;
   const Icon = cfg.icon;
+  const isFolder = m.type === 'folder';
 
   return (
-    <div className="flex items-center justify-between gap-3 p-3 hover:bg-elevated/40 transition-colors">
+    <div
+      onClick={onSelect}
+      onDoubleClick={(e) => {
+        if ((e.target as HTMLElement).closest('button')) return;
+        onOpen();
+      }}
+      title={isFolder ? 'Double-click to open folder contents' : 'Double-click to open'}
+      className={cn(
+        'flex items-center justify-between gap-3 p-3 transition-colors cursor-pointer select-none',
+        selected ? 'bg-accent-soft/40 ring-1 ring-inset ring-accent/40' : 'hover:bg-elevated/40',
+      )}
+    >
       <div className="flex items-center gap-3 min-w-0 flex-1">
         <div
           className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg"
@@ -492,8 +668,8 @@ function MaterialListRow({
             )}
           </div>
           <div className="flex flex-wrap items-center gap-x-3 text-[11px] text-muted">
-            <span>{cfg.label}</span>
-            {m.fileSize && <span>{formatBytes(m.fileSize)}</span>}
+            <span>{getMaterialBadgeLabel(m)}</span>
+            {m.fileSize && <span>{formatFileSize(m.fileSize)}</span>}
             {m.tags && m.tags.length > 0 && (
               <span>{m.tags.map((t) => `#${t}`).join(' ')}</span>
             )}
@@ -507,7 +683,8 @@ function MaterialListRow({
           className="btn-outline btn-xs gap-1 text-accent border-accent/40"
           onClick={onOpen}
         >
-          <ExternalLink size={12} /> Open
+          {isFolder ? <FolderOpen size={12} /> : <ExternalLink size={12} />}
+          {isFolder ? 'Browse' : 'Open'}
         </button>
         <button
           type="button"
@@ -542,6 +719,19 @@ function MaterialListRow({
    Add / Edit Material Modal
 ------------------------------------------------------------------ */
 
+type ResourceInputMode = 'folder' | 'file' | 'link' | 'path';
+
+function inferInitialMode(material: StudyMaterial | null): ResourceInputMode {
+  if (!material) return 'folder';
+  if (material.url) return 'link';
+  if (material.type === 'folder') {
+    return material.fileHandleKey ? 'folder' : 'path';
+  }
+  if (material.fileHandleKey) return 'file';
+  if (material.filePath) return 'path';
+  return 'file';
+}
+
 function MaterialDialog({
   material,
   onClose,
@@ -552,13 +742,11 @@ function MaterialDialog({
   const data = useData();
   const toast = useFeedbackStore((s) => s.toast);
 
-  const [inputMode, setInputMode] = useState<'file' | 'link' | 'path'>(
-    material?.url ? 'link' : material?.filePath ? 'path' : 'file',
-  );
+  const [inputMode, setInputMode] = useState<ResourceInputMode>(() => inferInitialMode(material));
 
   const [title, setTitle] = useState(material?.title ?? '');
   const [description, setDescription] = useState(material?.description ?? '');
-  const [type, setType] = useState<MaterialType>(material?.type ?? 'pdf');
+  const [type, setType] = useState<MaterialType>(material?.type ?? 'folder');
   const [subjectId, setSubjectId] = useState(material?.subjectId ?? '');
   const [tagsStr, setTagsStr] = useState((material?.tags ?? []).join(', '));
   const [url, setUrl] = useState(material?.url ?? '');
@@ -569,6 +757,34 @@ function MaterialDialog({
     material?.fileHandleKey,
   );
 
+  const handlePickLocalFolder = async () => {
+    const dir = await pickMaterialDirectory();
+    if (!dir) {
+      if (!isDirectoryPickerSupported()) {
+        toast({
+          kind: 'warning',
+          title: 'Folder picker unsupported',
+          message: 'Use Chrome or Edge desktop to link local folders directly.',
+        });
+      }
+      return;
+    }
+
+    const key = `dir-${Date.now()}`;
+    await saveMaterialDirectoryHandle(key, dir);
+    setFileHandleKey(key);
+    setFileName(dir.name);
+    setFileSize(undefined);
+    setType('folder');
+    if (!title) setTitle(dir.name);
+
+    toast({
+      kind: 'success',
+      title: 'Folder linked',
+      message: `Double-click "${dir.name}" to browse all contents inside StudyOS.`,
+    });
+  };
+
   const handlePickLocalFile = async () => {
     const res = await pickMaterialFile();
     if (!res) return;
@@ -576,23 +792,17 @@ function MaterialDialog({
     const key = `mat-${Date.now()}`;
     await saveMaterialHandle(key, handle);
 
+    const cls = classifyFileExtension(file.name);
     setFileHandleKey(key);
     setFileName(file.name);
     setFileSize(file.size);
-    if (!title) setTitle(file.name.replace(/\.[^/.]+$/, ''));
-
-    // Auto-detect type from extension
-    const ext = file.name.split('.').pop()?.toLowerCase();
-    if (ext === 'pdf') setType('pdf');
-    else if (['mp4', 'mkv', 'avi', 'mov', 'webm'].includes(ext || '')) setType('video');
-    else if (['mp3', 'wav', 'm4a', 'aac'].includes(ext || '')) setType('audio');
-    else if (['jpg', 'jpeg', 'png', 'svg', 'webp', 'gif'].includes(ext || '')) setType('image');
-    else setType('other');
+    setType(cls.materialType);
+    if (!title) setTitle(stripFileExtension(file.name) || file.name);
 
     toast({
       kind: 'success',
       title: 'File attached',
-      message: `${file.name} (${formatBytes(file.size)})`,
+      message: `${file.name} (${formatFileSize(file.size)})`,
     });
   };
 
@@ -608,15 +818,19 @@ function MaterialDialog({
     const payload = {
       title: title.trim(),
       description: description.trim(),
-      type,
+      type: inputMode === 'folder' ? 'folder' : type,
       subjectId: subjectId || null,
       topicId: null,
       tags,
       url: inputMode === 'link' ? url.trim() : undefined,
-      filePath: inputMode === 'path' ? filePath.trim() : undefined,
-      fileHandleKey: inputMode === 'file' ? fileHandleKey : undefined,
+      filePath:
+        inputMode === 'path' || inputMode === 'folder'
+          ? filePath.trim() || undefined
+          : undefined,
+      fileHandleKey:
+        inputMode === 'file' || inputMode === 'folder' ? fileHandleKey : undefined,
       fileName: fileName || undefined,
-      fileSize: fileSize || undefined,
+      fileSize: inputMode === 'file' ? fileSize || undefined : undefined,
     };
 
     if (material) {
@@ -631,11 +845,26 @@ function MaterialDialog({
 
   return (
     <Modal open onClose={onClose} title={material ? 'Edit Material' : 'Add Study Material'}>
-      <form onSubmit={submit} className="space-y-4 p-4">
+      <form onSubmit={submit} className="space-y-4">
         {/* Source tab selector */}
         <div>
           <span className="label">Resource Type</span>
-          <div className="grid grid-cols-3 gap-1.5 rounded-ctl border border-line bg-surface p-1 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-ctl border border-line bg-surface p-1 text-xs">
+            <button
+              type="button"
+              className={cn(
+                'rounded py-1.5 text-center font-medium transition-colors',
+                inputMode === 'folder'
+                  ? 'bg-accent text-white shadow-sm'
+                  : 'text-muted hover:text-ink',
+              )}
+              onClick={() => {
+                setInputMode('folder');
+                setType('folder');
+              }}
+            >
+              Local Folder
+            </button>
             <button
               type="button"
               className={cn(
@@ -646,7 +875,7 @@ function MaterialDialog({
               )}
               onClick={() => {
                 setInputMode('file');
-                setType('pdf');
+                if (type === 'folder' || type === 'link') setType('pdf');
               }}
             >
               Local File
@@ -685,6 +914,46 @@ function MaterialDialog({
         </div>
 
         {/* Dynamic Source Input */}
+        {inputMode === 'folder' && (
+          <div className="space-y-3 rounded-lg border border-line bg-surface/50 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-ink">Folder on Computer</span>
+              <button
+                type="button"
+                className="btn-outline btn-xs gap-1.5 text-accent"
+                onClick={() => void handlePickLocalFolder()}
+              >
+                <FolderOpen size={13} />
+                {fileHandleKey && fileName ? 'Change folder' : 'Choose folder'}
+              </button>
+            </div>
+            {fileHandleKey && fileName ? (
+              <div className="flex items-center gap-2 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-ink">
+                <Folder size={14} className="text-amber-500 shrink-0" />
+                <span className="truncate font-mono">{fileName}</span>
+              </div>
+            ) : (
+              <p className="text-[11px] text-muted">
+                {isDirectoryPickerSupported()
+                  ? 'Link a local folder so double-clicking opens it like a file manager inside StudyOS.'
+                  : 'Folder browsing requires Chrome or Edge desktop. You can still use Path String.'}
+              </p>
+            )}
+            <div>
+              <label className="block label">
+                Local path (optional — enables Copy Full Path for PPT / Word files)
+              </label>
+              <input
+                type="text"
+                className="input text-xs font-mono"
+                placeholder="e.g. D:\Study\Data Science Notes"
+                value={filePath}
+                onChange={(e) => setFilePath(e.target.value)}
+              />
+            </div>
+          </div>
+        )}
+
         {inputMode === 'file' && (
           <div className="rounded-lg border border-line bg-surface/50 p-3 space-y-2">
             <div className="flex items-center justify-between">
@@ -692,7 +961,7 @@ function MaterialDialog({
               <button
                 type="button"
                 className="btn-outline btn-xs gap-1.5 text-accent"
-                onClick={handlePickLocalFile}
+                onClick={() => void handlePickLocalFile()}
               >
                 <Upload size={13} />
                 {fileName ? 'Change file' : 'Choose file'}
@@ -702,11 +971,11 @@ function MaterialDialog({
               <div className="flex items-center gap-2 text-xs text-muted truncate">
                 <FileText size={14} className="text-accent shrink-0" />
                 <span className="truncate font-mono">{fileName}</span>
-                {fileSize && <span className="tabular">({formatBytes(fileSize)})</span>}
+                {fileSize && <span className="tabular">({formatFileSize(fileSize)})</span>}
               </div>
             ) : (
               <p className="text-[11px] text-muted">
-                Select a PDF, video, audio or document from your local storage.
+                Select a PDF, PowerPoint deck, document, video, audio or image from your computer.
               </p>
             )}
           </div>
@@ -746,7 +1015,7 @@ function MaterialDialog({
             className="input"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            placeholder="e.g. Unit 3 — Java Multithreading Slides"
+            placeholder="e.g. Data Science Notes"
             required
             data-autofocus
           />
@@ -778,12 +1047,12 @@ function MaterialDialog({
               value={type}
               onChange={(e) => setType(e.target.value as MaterialType)}
             >
+              <option value="folder">Folder</option>
               <option value="pdf">PDF Document</option>
               <option value="video">Video Lecture</option>
               <option value="audio">Audio / Podcast</option>
               <option value="image">Diagram / Image</option>
               <option value="link">Web Link</option>
-              <option value="folder">Folder</option>
               <option value="other">Other</option>
             </select>
           </div>

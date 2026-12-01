@@ -35,11 +35,18 @@ interface FSWritable {
   write: (data: string | BufferSource | Blob) => Promise<void>;
   close: () => Promise<void>;
 }
-interface FSFileHandle {
+export interface FSFileHandle {
   name: string;
   kind: 'file';
   getFile: () => Promise<File>;
   createWritable: (opts?: { keepExistingData?: boolean }) => Promise<FSWritable>;
+  queryPermission?: (d: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+  requestPermission?: (d: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+}
+export interface FSDirectoryHandle {
+  name: string;
+  kind: 'directory';
+  values: () => AsyncIterableIterator<FSFileHandle | FSDirectoryHandle>;
   queryPermission?: (d: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
   requestPermission?: (d: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
 }
@@ -51,10 +58,20 @@ interface PickerOpts {
   id?: string;
   startIn?: string;
 }
+interface DirectoryPickerOpts {
+  mode?: 'read' | 'readwrite';
+  id?: string;
+  startIn?: string;
+}
 type WindowWithFS = Window & {
   showSaveFilePicker?: (o?: PickerOpts) => Promise<FSFileHandle>;
   showOpenFilePicker?: (o?: PickerOpts) => Promise<FSFileHandle[]>;
+  showDirectoryPicker?: (o?: DirectoryPickerOpts) => Promise<FSDirectoryHandle>;
 };
+
+export function isDirectoryPickerSupported(): boolean {
+  return typeof window !== 'undefined' && 'showDirectoryPicker' in window;
+}
 
 const JSON_TYPES = [
   { description: 'Productivity data (JSON)', accept: { 'application/json': ['.json'] as string[] } },
@@ -384,23 +401,62 @@ export function importFromDisk(): Promise<OpenResult> {
 }
 
 /* ---------------------------------------------------------------- */
-/* Study Materials File Handles                                     */
+/* Study Materials File & Directory Handles                         */
 /* ---------------------------------------------------------------- */
 
 const MATERIAL_HANDLE_PREFIX = 'pos:material-handle:';
+const materialHandleCache = new Map<string, FSFileHandle | FSDirectoryHandle>();
+const IGNORED_SYSTEM_FILES = new Set(['desktop.ini', '.ds_store', 'thumbs.db']);
 
 export async function saveMaterialHandle(id: string, h: FSFileHandle): Promise<void> {
+  materialHandleCache.set(id, h);
   try {
     await set(`${MATERIAL_HANDLE_PREFIX}${id}`, h);
   } catch {
-    /* ignore */
+    /* ignore: in-memory cache still holds handle for this session */
   }
 }
 
 export async function getMaterialHandle(id: string): Promise<FSFileHandle | null> {
+  const cached = materialHandleCache.get(id);
+  if (cached && cached.kind === 'file' && typeof cached.getFile === 'function') {
+    return cached;
+  }
   try {
     const h = await get<FSFileHandle>(`${MATERIAL_HANDLE_PREFIX}${id}`);
-    if (h && typeof h.getFile === 'function') return h;
+    if (h && typeof h.getFile === 'function') {
+      materialHandleCache.set(id, h);
+      return h;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+export async function saveMaterialDirectoryHandle(
+  id: string,
+  h: FSDirectoryHandle,
+): Promise<void> {
+  materialHandleCache.set(id, h);
+  try {
+    await set(`${MATERIAL_HANDLE_PREFIX}${id}`, h);
+  } catch {
+    /* ignore: in-memory cache still holds handle for this session */
+  }
+}
+
+export async function getMaterialDirectoryHandle(id: string): Promise<FSDirectoryHandle | null> {
+  const cached = materialHandleCache.get(id);
+  if (cached && cached.kind === 'directory' && typeof cached.values === 'function') {
+    return cached;
+  }
+  try {
+    const h = await get<FSDirectoryHandle>(`${MATERIAL_HANDLE_PREFIX}${id}`);
+    if (h && h.kind === 'directory' && typeof h.values === 'function') {
+      materialHandleCache.set(id, h);
+      return h;
+    }
   } catch {
     /* ignore */
   }
@@ -408,6 +464,7 @@ export async function getMaterialHandle(id: string): Promise<FSFileHandle | null
 }
 
 export async function deleteMaterialHandle(id: string): Promise<void> {
+  materialHandleCache.delete(id);
   try {
     await del(`${MATERIAL_HANDLE_PREFIX}${id}`);
   } catch {
@@ -430,15 +487,89 @@ export async function pickMaterialFile(): Promise<{ handle: FSFileHandle; file: 
   }
 }
 
-export async function openMaterialFileHandle(h: FSFileHandle): Promise<boolean> {
+export async function pickMaterialDirectory(): Promise<FSDirectoryHandle | null> {
+  const win = window as unknown as WindowWithFS;
+  if (!win.showDirectoryPicker) return null;
   try {
-    if (h.queryPermission && h.requestPermission) {
-      let state = await h.queryPermission({ mode: 'read' });
-      if (state !== 'granted') {
-        state = await h.requestPermission({ mode: 'read' });
-      }
-      if (state !== 'granted') return false;
+    const dir = await win.showDirectoryPicker({ mode: 'read' });
+    return dir ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function ensureHandleReadPermission(
+  h: FSFileHandle | FSDirectoryHandle,
+  requestIfPrompt = true,
+): Promise<PermissionState> {
+  if (!h.queryPermission) return 'granted';
+  try {
+    let state = await h.queryPermission({ mode: 'read' });
+    if (state !== 'granted' && requestIfPrompt && h.requestPermission) {
+      state = await h.requestPermission({ mode: 'read' });
     }
+    return state;
+  } catch {
+    return 'denied';
+  }
+}
+
+export interface FolderEntry {
+  name: string;
+  kind: 'file' | 'directory';
+  handle: FSFileHandle | FSDirectoryHandle;
+  size?: number;
+  lastModified?: number;
+}
+
+export interface ListDirectoryResult {
+  status: 'ok' | 'permission-required' | 'error';
+  entries: FolderEntry[];
+  error?: string;
+}
+
+export async function listDirectoryEntries(
+  dir: FSDirectoryHandle,
+  opts?: { requestPermission?: boolean },
+): Promise<ListDirectoryResult> {
+  try {
+    const perm = await ensureHandleReadPermission(dir, opts?.requestPermission ?? false);
+    if (perm !== 'granted') {
+      return { status: 'permission-required', entries: [] };
+    }
+
+    const entries: FolderEntry[] = [];
+    for await (const entry of dir.values()) {
+      if (IGNORED_SYSTEM_FILES.has(entry.name.toLowerCase())) continue;
+      if (entry.kind === 'directory') {
+        entries.push({ name: entry.name, kind: 'directory', handle: entry });
+      } else {
+        let size: number | undefined;
+        let lastModified: number | undefined;
+        try {
+          const file = await entry.getFile();
+          size = file.size;
+          lastModified = file.lastModified;
+        } catch {
+          /* ignore unreadable file metadata so listing continues */
+        }
+        entries.push({ name: entry.name, kind: 'file', handle: entry, size, lastModified });
+      }
+    }
+    return { status: 'ok', entries };
+  } catch (err) {
+    return {
+      status: 'error',
+      entries: [],
+      error: err instanceof Error ? err.message : 'Unable to read folder contents.',
+    };
+  }
+}
+
+export async function openFileHandleInBrowser(h: FSFileHandle): Promise<boolean> {
+  try {
+    const perm = await ensureHandleReadPermission(h, true);
+    if (perm !== 'granted') return false;
     const file = await h.getFile();
     const url = URL.createObjectURL(file);
     const win = window.open(url, '_blank');
@@ -450,9 +581,32 @@ export async function openMaterialFileHandle(h: FSFileHandle): Promise<boolean> 
       a.click();
       a.remove();
     }
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
     return true;
   } catch {
     return false;
   }
+}
+
+export async function downloadFileHandle(h: FSFileHandle): Promise<boolean> {
+  try {
+    const perm = await ensureHandleReadPermission(h, true);
+    if (perm !== 'granted') return false;
+    const file = await h.getFile();
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 15000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function openMaterialFileHandle(h: FSFileHandle): Promise<boolean> {
+  return openFileHandleInBrowser(h);
 }
