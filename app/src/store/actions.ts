@@ -27,6 +27,7 @@ import { diffDaysISO, minutesToHHMM, startOfWeekISO, todayISO, toISODate } from 
 import { applyPenaltyXP, awardXP, revokeXP, studySessionXP, taskXP, XP_RULES } from '@/services/xp';
 import { ensureLog } from '@/services/rollup';
 import { applyStreakFreeze, removeStreakFreeze, type FreezeResult } from '@/services/streaks';
+import { flattenSyllabusFromEntries } from '@/services/examUtils';
 import { useDataStore, type MutateOpts } from './useDataStore';
 import { useFeedbackStore } from './useFeedbackStore';
 
@@ -952,11 +953,32 @@ export function deleteExam(id: string): void {
   });
 }
 
-export function toggleExamSyllabusItem(examId: string, itemId: string): void {
+function syncExamSyllabusMirror(exam: Exam): void {
+  if (!exam.entries || exam.entries.length === 0) return;
+  const { syllabus, syllabusChecked } = flattenSyllabusFromEntries(exam.entries);
+  exam.syllabus = syllabus;
+  exam.syllabusChecked = syllabusChecked;
+}
+
+export function toggleExamSyllabusItem(examId: string, itemId: string, entryId?: string): void {
   mutate((d) => {
     d.exams = d.exams || [];
     const exam = d.exams.find((e) => e.id === examId);
     if (!exam) return;
+
+    if (exam.entries && exam.entries.length > 0) {
+      const target =
+        (entryId ? exam.entries.find((ent) => ent.id === entryId) : undefined) ??
+        exam.entries.find((ent) => ent.syllabus.some((s) => s.id === itemId));
+      if (!target) return;
+      const exists = target.syllabusChecked.includes(itemId);
+      target.syllabusChecked = exists
+        ? target.syllabusChecked.filter((id) => id !== itemId)
+        : [...target.syllabusChecked, itemId];
+      syncExamSyllabusMirror(exam);
+      return;
+    }
+
     const exists = exam.syllabusChecked.includes(itemId);
     if (exists) {
       exam.syllabusChecked = exam.syllabusChecked.filter((id) => id !== itemId);
@@ -966,24 +988,52 @@ export function toggleExamSyllabusItem(examId: string, itemId: string): void {
   });
 }
 
-export function addExamSyllabusItem(examId: string, text: string, topicId?: string): void {
+export function addExamSyllabusItem(
+  examId: string,
+  text: string,
+  topicId?: string,
+  entryId?: string,
+): void {
   mutate((d) => {
     d.exams = d.exams || [];
     const exam = d.exams.find((e) => e.id === examId);
     if (!exam) return;
-    exam.syllabus.push({
+    const newItem = {
       id: uid('syl'),
       text: text.trim(),
       topicId,
-    });
+    };
+
+    if (exam.entries && exam.entries.length > 0) {
+      const target =
+        (entryId ? exam.entries.find((ent) => ent.id === entryId) : undefined) ??
+        exam.entries[0];
+      target.syllabus.push(newItem);
+      syncExamSyllabusMirror(exam);
+      return;
+    }
+
+    exam.syllabus.push(newItem);
   });
 }
 
-export function removeExamSyllabusItem(examId: string, itemId: string): void {
+export function removeExamSyllabusItem(examId: string, itemId: string, entryId?: string): void {
   mutate((d) => {
     d.exams = d.exams || [];
     const exam = d.exams.find((e) => e.id === examId);
     if (!exam) return;
+
+    if (exam.entries && exam.entries.length > 0) {
+      const target =
+        (entryId ? exam.entries.find((ent) => ent.id === entryId) : undefined) ??
+        exam.entries.find((ent) => ent.syllabus.some((s) => s.id === itemId));
+      if (!target) return;
+      target.syllabus = target.syllabus.filter((s) => s.id !== itemId);
+      target.syllabusChecked = target.syllabusChecked.filter((id) => id !== itemId);
+      syncExamSyllabusMirror(exam);
+      return;
+    }
+
     exam.syllabus = exam.syllabus.filter((s) => s.id !== itemId);
     exam.syllabusChecked = exam.syllabusChecked.filter((id) => id !== itemId);
   });

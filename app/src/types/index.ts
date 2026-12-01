@@ -429,6 +429,17 @@ export interface ExamSyllabusItem {
   topicId?: string;
 }
 
+export interface ExamSubjectEntry {
+  id: string;
+  subjectId: string | null;
+  date: ISODate;
+  time: HHMM | null;
+  durationMinutes: number;
+  venue: string;
+  syllabus: ExamSyllabusItem[];
+  syllabusChecked: string[];
+}
+
 export interface Exam {
   id: string;
   subjectId: string | null;
@@ -439,6 +450,8 @@ export interface Exam {
   venue: string;
   syllabus: ExamSyllabusItem[];
   syllabusChecked: string[];
+  /** Optional multi-subject papers grouped under this exam title. Legacy single-subject exams omit this and use the top-level fields. */
+  entries?: ExamSubjectEntry[];
   notes: string;
   createdAt: ISOInstant;
 }

@@ -1,33 +1,29 @@
 import { useMemo, useState } from 'react';
 import {
-  AlertCircle,
-  BookOpen,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Edit2,
   FileCheck,
   GraduationCap,
+  Layers,
   MapPin,
   Plus,
-  Search,
   Trash2,
-  ChevronDown,
-  ChevronUp,
 } from 'lucide-react';
-import type { Exam, ExamSyllabusItem, HHMM, ISODate, Topic } from '@/types';
+import type { Exam, ExamSubjectEntry, ISODate, Subject } from '@/types';
 import {
   addExamSyllabusItem,
-  createExam,
   deleteExam,
   removeExamSyllabusItem,
   toggleExamSyllabusItem,
-  updateExam,
 } from '@/store/actions';
 import { useData } from '@/hooks/useMetrics';
-import { useFeedbackStore } from '@/store/useFeedbackStore';
+import { getExamDateInfo, getExamEntries, getExamProgress } from '@/services/examUtils';
+import { ExamDialog } from '@/components/exams/ExamDialog';
 import { Card, PageHeader, ProgressBar, StatCard } from '@/components/ui/Primitives';
-import { Modal } from '@/components/ui/Modal';
 import { confirmAction } from '@/utils/confirm';
 import { formatDateShort, formatHHMM12, todayISO } from '@/utils/date';
 import { daysUntil } from '@/utils/time';
@@ -36,38 +32,56 @@ import { cn, pct } from '@/utils/misc';
 export function Exams() {
   const data = useData();
   const today = todayISO();
-  const exams = data.exams || [];
+  const exams = useMemo(() => data.exams ?? [], [data.exams]);
 
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<Exam | null>(null);
+  const [addingSubjectToExam, setAddingSubjectToExam] = useState<Exam | null>(null);
   const [showPast, setShowPast] = useState(false);
 
-  const upcoming = useMemo(
-    () =>
-      exams
-        .filter((e) => e.date >= today)
-        .sort((a, b) => a.date.localeCompare(b.date) || (a.time || '').localeCompare(b.time || '')),
-    [exams, today],
-  );
+  const { upcoming, past } = useMemo(() => {
+    const up: { exam: Exam; sortDate: ISODate; sortTime: string; lastDate: ISODate }[] = [];
+    const pa: { exam: Exam; sortDate: ISODate; sortTime: string; lastDate: ISODate }[] = [];
 
-  const past = useMemo(
-    () =>
-      exams
-        .filter((e) => e.date < today)
-        .sort((a, b) => b.date.localeCompare(a.date)),
-    [exams, today],
-  );
+    for (const exam of exams) {
+      const info = getExamDateInfo(exam, today);
+      const item = { exam, sortDate: info.sortDate, sortTime: info.sortTime, lastDate: info.lastDate };
+      if (info.isUpcoming) up.push(item);
+      else pa.push(item);
+    }
+
+    up.sort((a, b) => a.sortDate.localeCompare(b.sortDate) || a.sortTime.localeCompare(b.sortTime));
+    pa.sort((a, b) => b.lastDate.localeCompare(a.lastDate));
+
+    return {
+      upcoming: up.map((x) => x.exam),
+      past: pa.map((x) => x.exam),
+    };
+  }, [exams, today]);
 
   const nextExam = upcoming[0] ?? null;
-  const daysToNext = nextExam ? daysUntil(nextExam.date, today) : null;
+  const nextExamInfo = useMemo(
+    () => (nextExam ? getExamDateInfo(nextExam, today) : null),
+    [nextExam, today],
+  );
+  const daysToNext = nextExamInfo ? nextExamInfo.daysToNext : null;
 
-  // Average syllabus prep across upcoming exams
+  const upcomingSubjectsTotal = useMemo(
+    () => upcoming.reduce((sum, e) => sum + getExamEntries(e).length, 0),
+    [upcoming],
+  );
+
+  // Average syllabus prep across upcoming exams (including all grouped subjects)
   const avgPrep = useMemo(() => {
     if (upcoming.length === 0) return 0;
-    const totalItems = upcoming.reduce((sum, e) => sum + e.syllabus.length, 0);
-    if (totalItems === 0) return 0;
-    const totalChecked = upcoming.reduce((sum, e) => sum + e.syllabusChecked.length, 0);
-    return Math.round((totalChecked / totalItems) * 100);
+    let totalItems = 0;
+    let totalChecked = 0;
+    for (const e of upcoming) {
+      const p = getExamProgress(e);
+      totalItems += p.total;
+      totalChecked += p.checked;
+    }
+    return totalItems === 0 ? 0 : Math.round((totalChecked / totalItems) * 100);
   }, [upcoming]);
 
   return (
@@ -91,13 +105,23 @@ export function Exams() {
           icon={<FileCheck size={18} />}
           label="Upcoming exams"
           value={upcoming.length}
-          hint={upcoming.length === 0 ? 'No exams scheduled' : 'Scheduled this semester'}
+          hint={
+            upcoming.length === 0
+              ? 'No exams scheduled'
+              : upcomingSubjectsTotal > upcoming.length
+                ? `${upcomingSubjectsTotal} subjects scheduled`
+                : 'Scheduled this semester'
+          }
         />
         <StatCard
           icon={<Clock size={18} />}
           label="Next exam in"
           value={daysToNext !== null ? (daysToNext === 0 ? 'Today' : `${daysToNext}d`) : '—'}
-          hint={nextExam ? `${nextExam.title} · ${formatDateShort(nextExam.date)}` : 'None pending'}
+          hint={
+            nextExam && nextExamInfo
+              ? `${nextExam.title} · ${formatDateShort(nextExamInfo.sortDate)}`
+              : 'None pending'
+          }
           tone={
             daysToNext !== null && daysToNext <= 3
               ? 'var(--c-danger)'
@@ -123,8 +147,8 @@ export function Exams() {
             </div>
             <p className="mt-3 text-base font-semibold text-ink">No exams scheduled yet</p>
             <p className="mt-1 max-w-sm text-xs text-muted">
-              Add your mid-term, end-term, or practical exam schedules to track countdowns, venues,
-              and syllabus preparation checklist.
+              Add your mid-term, end-term, or multi-subject practical exam schedules to track
+              countdowns, venues, and syllabus checklists.
             </p>
             <button
               type="button"
@@ -144,6 +168,7 @@ export function Exams() {
                 exam={exam}
                 today={today}
                 onEdit={() => setEditing(exam)}
+                onAddSubject={() => setAddingSubjectToExam(exam)}
               />
             ))}
           </div>
@@ -168,6 +193,7 @@ export function Exams() {
                       today={today}
                       isPast
                       onEdit={() => setEditing(exam)}
+                      onAddSubject={() => setAddingSubjectToExam(exam)}
                     />
                   ))}
                 </div>
@@ -177,12 +203,14 @@ export function Exams() {
         </div>
       )}
 
-      {(creating || editing) && (
+      {(creating || editing || addingSubjectToExam) && (
         <ExamDialog
-          exam={editing}
+          exam={addingSubjectToExam ?? editing}
+          startWithNewSubject={Boolean(addingSubjectToExam)}
           onClose={() => {
             setCreating(false);
             setEditing(null);
+            setAddingSubjectToExam(null);
           }}
         />
       )}
@@ -191,7 +219,7 @@ export function Exams() {
 }
 
 /* ------------------------------------------------------------------
-   Exam Card
+   Exam Card (supports both single-subject and grouped multi-subject)
 ------------------------------------------------------------------ */
 
 function ExamCard({
@@ -199,23 +227,38 @@ function ExamCard({
   today,
   isPast = false,
   onEdit,
+  onAddSubject,
 }: {
   exam: Exam;
   today: ISODate;
   isPast?: boolean;
   onEdit: () => void;
+  onAddSubject: () => void;
 }) {
   const data = useData();
-  const subject = data.subjects.find((s) => s.id === exam.subjectId);
-  const daysLeft = daysUntil(exam.date, today);
+  const dateInfo = useMemo(() => getExamDateInfo(exam, today), [exam, today]);
+  const overall = useMemo(() => getExamProgress(exam), [exam]);
 
-  const [expanded, setExpanded] = useState(false);
-  const [newSyllabusText, setNewSyllabusText] = useState('');
+  const entries = dateInfo.entriesSorted;
+  const isMulti = entries.length > 1;
+  const singleEntry = entries[0];
+  const singleSubject = singleEntry?.subjectId
+    ? data.subjects.find((s) => s.id === singleEntry.subjectId) ?? null
+    : null;
 
-  const prepCount = exam.syllabusChecked.length;
-  const totalCount = exam.syllabus.length;
-  const prepProgress = pct(prepCount, totalCount);
+  const [singleExpanded, setSingleExpanded] = useState(false);
+  const [expandedEntryIds, setExpandedEntryIds] = useState<Set<string>>(() => new Set());
 
+  const toggleEntryExpanded = (entryId: string) => {
+    setExpandedEntryIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(entryId)) next.delete(entryId);
+      else next.add(entryId);
+      return next;
+    });
+  };
+
+  const daysLeft = dateInfo.daysToNext;
   const urgencyColor =
     daysLeft <= 3
       ? 'text-danger border-danger/40 bg-danger/10'
@@ -223,12 +266,20 @@ function ExamCard({
         ? 'text-warn border-warn/40 bg-warn/10'
         : 'text-accent border-accent/40 bg-accent/10';
 
-  const handleAddSyllabus = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newSyllabusText.trim()) return;
-    addExamSyllabusItem(exam.id, newSyllabusText.trim());
-    setNewSyllabusText('');
-  };
+  const uniqueVenues = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const ent of entries) {
+      const v = ent.venue.trim();
+      if (!v) continue;
+      const key = v.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(v);
+      }
+    }
+    return out;
+  }, [entries]);
 
   return (
     <Card className={cn(isPast && 'opacity-65')}>
@@ -237,58 +288,64 @@ function ExamCard({
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-base font-semibold text-ink">{exam.title}</h3>
-              {subject && (
-                <span
-                  className="chip font-medium text-xs gap-1"
-                  style={{
-                    borderColor: `${subject.color}40`,
-                    background: `${subject.color}15`,
-                    color: subject.color,
-                  }}
-                >
-                  <span
-                    className="h-1.5 w-1.5 rounded-full"
-                    style={{ background: subject.color }}
-                  />
-                  {subject.code} · {subject.name}
+              {isMulti ? (
+                <span className="chip gap-1 border-accent/35 bg-accent-soft/60 text-xs font-medium text-accent">
+                  <Layers size={11} />
+                  {entries.length} subjects
                 </span>
+              ) : (
+                singleSubject && (
+                  <span
+                    className="chip gap-1 text-xs font-medium"
+                    style={{
+                      borderColor: `${singleSubject.color}40`,
+                      background: `${singleSubject.color}15`,
+                      color: singleSubject.color,
+                    }}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ background: singleSubject.color }}
+                    />
+                    {singleSubject.code} · {singleSubject.name}
+                  </span>
+                )
               )}
             </div>
 
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
               <span className="flex items-center gap-1">
                 <Calendar size={13} className="text-accent" />
-                {formatDateShort(exam.date)}
+                {dateInfo.firstDate === dateInfo.lastDate
+                  ? formatDateShort(dateInfo.firstDate)
+                  : `${formatDateShort(dateInfo.firstDate)} – ${formatDateShort(dateInfo.lastDate)}`}
               </span>
-              {exam.time && (
+              {!isMulti && singleEntry?.time && (
                 <span className="flex items-center gap-1 tabular">
                   <Clock size={13} />
-                  {formatHHMM12(exam.time)}
-                  {exam.durationMinutes > 0 && ` (${exam.durationMinutes} min)`}
+                  {formatHHMM12(singleEntry.time)}
+                  {singleEntry.durationMinutes > 0 && ` (${singleEntry.durationMinutes} min)`}
                 </span>
               )}
-              {exam.venue && (
+              {uniqueVenues.length > 0 && (
                 <span className="flex items-center gap-1">
                   <MapPin size={13} />
-                  {exam.venue}
+                  {uniqueVenues.length <= 2
+                    ? uniqueVenues.join(' · ')
+                    : `${uniqueVenues.length} venues`}
                 </span>
               )}
             </div>
 
             {exam.notes && (
-              <p className="text-xs text-muted line-clamp-2 pt-1">{exam.notes}</p>
+              <p className="line-clamp-2 pt-1 text-xs text-muted">{exam.notes}</p>
             )}
           </div>
 
           <div className="flex items-center gap-3 sm:flex-col sm:items-end">
             {!isPast && (
-              <div
-                className={cn(
-                  'rounded-lg border px-3 py-1 text-center font-bold',
-                  urgencyColor,
-                )}
-              >
-                <div className="text-lg tabular leading-none">
+              <div className={cn('rounded-lg border px-3 py-1 text-center font-bold', urgencyColor)}>
+                <div className="text-lg leading-none tabular">
                   {daysLeft === 0 ? 'Today' : `${daysLeft}d`}
                 </div>
                 <div className="text-[10px] uppercase tracking-wider opacity-80">
@@ -298,6 +355,15 @@ function ExamCard({
             )}
 
             <div className="flex items-center gap-1">
+              <button
+                type="button"
+                className="btn-outline btn-xs h-7 gap-1 px-2 text-xs"
+                onClick={onAddSubject}
+                title="Add another subject to this exam"
+              >
+                <Plus size={12} />
+                <span className="hidden sm:inline">Add subject</span>
+              </button>
               <button
                 type="button"
                 className="btn-ghost btn-xs h-7 w-7 p-0"
@@ -326,93 +392,152 @@ function ExamCard({
           </div>
         </div>
 
-        {/* Preparation checklist preview */}
+        {/* Overall Syllabus preparation progress */}
         <div className="mt-3 border-t border-line/60 pt-3">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-ink flex items-center gap-1.5">
+            <span className="flex items-center gap-1.5 font-medium text-ink">
               <CheckCircle2 size={13} className="text-accent" />
               Syllabus preparation
             </span>
             <span className="tabular text-muted">
-              {prepCount} / {totalCount} topics ({prepProgress}%)
+              {overall.checked} / {overall.total} topics ({overall.percent}%)
             </span>
           </div>
 
           <div className="mt-1.5">
-            <ProgressBar value={prepProgress / 100} tone="accent" />
+            <ProgressBar value={overall.percent / 100} tone="accent" />
           </div>
 
-          <div className="mt-2 flex items-center justify-between">
-            <button
-              type="button"
-              className="text-xs text-accent hover:underline flex items-center gap-1"
-              onClick={() => setExpanded(!expanded)}
-            >
-              {expanded ? 'Hide checklist' : `View checklist (${totalCount} items)`}
-              {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-            </button>
-          </div>
-
-          {expanded && (
-            <div className="mt-3 rounded-lg border border-line bg-surface/50 p-3 space-y-2 animate-fade-in text-xs">
-              <div className="space-y-1.5">
-                {exam.syllabus.length === 0 ? (
-                  <p className="text-muted text-[11px] italic">No syllabus topics added yet.</p>
-                ) : (
-                  exam.syllabus.map((item) => {
-                    const isChecked = exam.syllabusChecked.includes(item.id);
-                    const topicInfo = subject?.topics.find(
-                      (t) => t.id === item.topicId || t.title.toLowerCase() === item.text.toLowerCase(),
-                    );
-                    return (
-                      <div
-                        key={item.id}
-                        className="flex items-center justify-between gap-2 group hover:bg-elevated/40 p-1 rounded"
-                      >
-                        <label className="flex items-center gap-2 cursor-pointer min-w-0 flex-1">
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => toggleExamSyllabusItem(exam.id, item.id)}
-                            className="rounded border-line text-accent focus:ring-accent"
-                          />
-                          <span className={cn('text-ink truncate', isChecked && 'line-through text-muted')}>
-                            {item.text}
-                          </span>
-                        </label>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {topicInfo?.module && (
-                            <span className="text-[10px] text-muted/70 bg-elevated/70 border border-line/40 px-1.5 py-0.5 rounded truncate max-w-[120px]">
-                              {topicInfo.module}
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            className="opacity-0 group-hover:opacity-100 text-muted hover:text-danger p-0.5"
-                            onClick={() => removeExamSyllabusItem(exam.id, item.id)}
-                            title="Remove item"
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
+          {!isMulti && singleEntry ? (
+            <>
+              <div className="mt-2 flex items-center justify-between">
+                <button
+                  type="button"
+                  className="flex items-center gap-1 text-xs text-accent hover:underline"
+                  onClick={() => setSingleExpanded(!singleExpanded)}
+                >
+                  {singleExpanded
+                    ? 'Hide checklist'
+                    : `View checklist (${singleEntry.syllabus.length} items)`}
+                  {singleExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                </button>
               </div>
 
-              <form onSubmit={handleAddSyllabus} className="flex gap-1.5 pt-2 border-t border-line/40">
-                <input
-                  type="text"
-                  placeholder="Add custom topic or note..."
-                  value={newSyllabusText}
-                  onChange={(e) => setNewSyllabusText(e.target.value)}
-                  className="input input-sm flex-1 text-xs py-1"
+              {singleExpanded && (
+                <SubjectChecklistPanel
+                  examId={exam.id}
+                  entry={singleEntry}
+                  subject={singleSubject}
                 />
-                <button type="submit" className="btn-outline btn-xs gap-1">
-                  <Plus size={12} /> Add
-                </button>
-              </form>
+              )}
+            </>
+          ) : (
+            <div className="mt-3 divide-y divide-line/60 overflow-hidden rounded-lg border border-line/80 bg-elevated/25">
+              {entries.map((entry) => {
+                const sub = entry.subjectId
+                  ? data.subjects.find((s) => s.id === entry.subjectId) ?? null
+                  : null;
+                const entryTotal = entry.syllabus.length;
+                const entryChecked = entry.syllabusChecked.length;
+                const entryPct = pct(entryChecked, entryTotal);
+                const entryDays = daysUntil(entry.date, today);
+                const isExpanded = expandedEntryIds.has(entry.id);
+
+                return (
+                  <div key={entry.id} className="p-3">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {sub ? (
+                            <span
+                              className="chip gap-1.5 text-xs font-medium"
+                              style={{
+                                borderColor: `${sub.color}40`,
+                                background: `${sub.color}15`,
+                                color: sub.color,
+                              }}
+                            >
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{ background: sub.color }}
+                              />
+                              {sub.code} · {sub.name}
+                            </span>
+                          ) : (
+                            <span className="text-xs font-medium text-ink">Unlinked subject</span>
+                          )}
+                          <span
+                            className={cn(
+                              'rounded px-1.5 py-0.5 text-[10px] font-semibold tabular border',
+                              entryDays < 0
+                                ? 'border-line bg-elevated text-muted'
+                                : entryDays === 0
+                                  ? 'border-danger/35 bg-danger/10 text-danger'
+                                  : entryDays <= 3
+                                    ? 'border-danger/30 bg-danger/10 text-danger'
+                                    : entryDays <= 7
+                                      ? 'border-warn/30 bg-warn/10 text-warn'
+                                      : 'border-accent/30 bg-accent/10 text-accent',
+                            )}
+                          >
+                            {entryDays < 0 ? 'Done' : entryDays === 0 ? 'Today' : `${entryDays}d`}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 text-xs text-muted tabular">
+                          <span className="inline-flex items-center gap-1">
+                            <Calendar size={12} className="text-accent" />
+                            {formatDateShort(entry.date)}
+                          </span>
+                          {entry.time && (
+                            <span className="inline-flex items-center gap-1">
+                              <Clock size={12} />
+                              {formatHHMM12(entry.time)}
+                              {entry.durationMinutes > 0 && ` (${entry.durationMinutes} min)`}
+                            </span>
+                          )}
+                          {entry.venue && (
+                            <span className="inline-flex items-center gap-1">
+                              <MapPin size={12} />
+                              {entry.venue}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-3">
+                        <div className="flex items-center gap-2 text-xs tabular text-muted">
+                          <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-line sm:block">
+                            <div
+                              className="h-full rounded-full bg-accent transition-[width] duration-300"
+                              style={{ width: `${entryPct}%` }}
+                            />
+                          </div>
+                          <span>
+                            {entryChecked}/{entryTotal}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => toggleEntryExpanded(entry.id)}
+                          className="btn-ghost btn-xs gap-1 px-2 py-1 text-xs text-accent"
+                        >
+                          <span>{isExpanded ? 'Hide' : 'Checklist'}</span>
+                          {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && (
+                      <SubjectChecklistPanel
+                        examId={exam.id}
+                        entry={entry}
+                        subject={sub}
+                      />
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -421,524 +546,84 @@ function ExamCard({
   );
 }
 
-/* ------------------------------------------------------------------
-   Add / Edit Exam Modal
------------------------------------------------------------------- */
-
-interface ModuleGroup {
-  name: string;
-  topics: Topic[];
-}
-
-function IndeterminateCheckbox({
-  checked,
-  indeterminate,
-  onChange,
-  className,
+function SubjectChecklistPanel({
+  examId,
+  entry,
+  subject,
 }: {
-  checked: boolean;
-  indeterminate: boolean;
-  onChange: () => void;
-  className?: string;
+  examId: string;
+  entry: ExamSubjectEntry;
+  subject: Subject | null;
 }) {
-  return (
-    <input
-      type="checkbox"
-      checked={checked}
-      ref={(el) => {
-        if (el) el.indeterminate = indeterminate;
-      }}
-      onChange={onChange}
-      className={className}
-    />
-  );
-}
+  const [newSyllabusText, setNewSyllabusText] = useState('');
 
-function ExamDialog({ exam, onClose }: { exam: Exam | null; onClose: () => void }) {
-  const data = useData();
-  const toast = useFeedbackStore((s) => s.toast);
-
-  const [title, setTitle] = useState(exam?.title ?? '');
-  const [subjectId, setSubjectId] = useState(exam?.subjectId ?? '');
-  const [date, setDate] = useState(exam?.date ?? todayISO());
-  const [time, setTime] = useState<HHMM>(exam?.time ?? '09:30');
-  const [durationMinutes, setDurationMinutes] = useState(String(exam?.durationMinutes ?? 180));
-  const [venue, setVenue] = useState(exam?.venue ?? '');
-  const [notes, setNotes] = useState(exam?.notes ?? '');
-
-  // Selected topics from subject for syllabus coverage
-  const [selectedTopicIds, setSelectedTopicIds] = useState<Set<string>>(() => {
-    const ids = new Set<string>();
-    if (exam && exam.subjectId) {
-      const sub = data.subjects.find((s) => s.id === exam.subjectId);
-      if (sub) {
-        exam.syllabus.forEach((item) => {
-          if (item.topicId) {
-            ids.add(item.topicId);
-          } else {
-            const match = sub.topics.find(
-              (t) => t.title.toLowerCase() === item.text.toLowerCase(),
-            );
-            if (match) ids.add(match.id);
-          }
-        });
-      }
-    } else if (!exam && subjectId) {
-      const sub = data.subjects.find((s) => s.id === subjectId);
-      sub?.topics.forEach((t) => ids.add(t.id));
-    }
-    return ids;
-  });
-
-  const [topicSearch, setTopicSearch] = useState('');
-  const [collapsedModules, setCollapsedModules] = useState<Set<string>>(new Set());
-
-  const selectedSubject = useMemo(
-    () => (subjectId ? data.subjects.find((s) => s.id === subjectId) : null),
-    [data.subjects, subjectId],
-  );
-
-  // Group topics by module
-  const moduleGroups = useMemo<ModuleGroup[]>(() => {
-    if (!selectedSubject || selectedSubject.topics.length === 0) return [];
-
-    const map = new Map<string, Topic[]>();
-    for (const topic of selectedSubject.topics) {
-      const modName = topic.module?.trim() || 'General Topics';
-      if (!map.has(modName)) {
-        map.set(modName, []);
-      }
-      map.get(modName)!.push(topic);
-    }
-
-    return Array.from(map.entries()).map(([name, topics]) => ({
-      name,
-      topics,
-    }));
-  }, [selectedSubject]);
-
-  // Filter module groups by search query
-  const filteredGroups = useMemo(() => {
-    if (!topicSearch.trim()) return moduleGroups;
-    const q = topicSearch.trim().toLowerCase();
-
-    return moduleGroups
-      .map((group) => {
-        const matchesGroupName = group.name.toLowerCase().includes(q);
-        const matchingTopics = group.topics.filter(
-          (t) => matchesGroupName || t.title.toLowerCase().includes(q),
-        );
-        return {
-          name: group.name,
-          topics: matchingTopics,
-        };
-      })
-      .filter((group) => group.topics.length > 0);
-  }, [moduleGroups, topicSearch]);
-
-  const handleSubjectChange = (newSubjectId: string) => {
-    setSubjectId(newSubjectId);
-    const sub = data.subjects.find((s) => s.id === newSubjectId);
-    if (!exam && newSubjectId) {
-      if (sub && !title) {
-        setTitle(`${sub.name} Examination`);
-      }
-    }
-    // Select all topics of the new subject by default
-    if (sub && sub.topics.length > 0) {
-      setSelectedTopicIds(new Set(sub.topics.map((t) => t.id)));
-    } else {
-      setSelectedTopicIds(new Set());
-    }
-    setTopicSearch('');
-  };
-
-  const handleSelectAll = () => {
-    if (!selectedSubject) return;
-    setSelectedTopicIds(new Set(selectedSubject.topics.map((t) => t.id)));
-  };
-
-  const handleDeselectAll = () => {
-    setSelectedTopicIds(new Set());
-  };
-
-  const toggleGroup = (group: ModuleGroup) => {
-    const allSelected = group.topics.every((t) => selectedTopicIds.has(t.id));
-    setSelectedTopicIds((prev) => {
-      const next = new Set(prev);
-      if (allSelected) {
-        group.topics.forEach((t) => next.delete(t.id));
-      } else {
-        group.topics.forEach((t) => next.add(t.id));
-      }
-      return next;
-    });
-  };
-
-  const toggleTopic = (topicId: string) => {
-    setSelectedTopicIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(topicId)) {
-        next.delete(topicId);
-      } else {
-        next.add(topicId);
-      }
-      return next;
-    });
-  };
-
-  const toggleCollapseModule = (moduleName: string) => {
-    setCollapsedModules((prev) => {
-      const next = new Set(prev);
-      if (next.has(moduleName)) {
-        next.delete(moduleName);
-      } else {
-        next.add(moduleName);
-      }
-      return next;
-    });
-  };
-
-  const submit = (e: React.FormEvent) => {
+  const handleAddSyllabus = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || !date) return;
-
-    let syllabusItems: ExamSyllabusItem[] = [];
-    let updatedChecked: string[] = [];
-
-    if (subjectId && selectedSubject) {
-      const selectedTopicsList = selectedSubject.topics.filter((t) =>
-        selectedTopicIds.has(t.id),
-      );
-
-      if (exam) {
-        // Map existing syllabus items to preserve original ID and checked status
-        const existingTopicMap = new Map<string, ExamSyllabusItem>();
-        exam.syllabus.forEach((item) => {
-          if (item.topicId) existingTopicMap.set(item.topicId, item);
-          else existingTopicMap.set(item.text.toLowerCase(), item);
-        });
-
-        syllabusItems = selectedTopicsList.map((t) => {
-          const existing =
-            existingTopicMap.get(t.id) || existingTopicMap.get(t.title.toLowerCase());
-          if (existing) return existing;
-          return {
-            id: t.id,
-            text: t.title,
-            topicId: t.id,
-          };
-        });
-
-        // Also preserve custom items manually added to this exam that aren't subject topics
-        const subjectTopicIds = new Set(selectedSubject.topics.map((t) => t.id));
-        const subjectTopicTitles = new Set(
-          selectedSubject.topics.map((t) => t.title.toLowerCase()),
-        );
-        const customItems = exam.syllabus.filter(
-          (item) =>
-            (!item.topicId && !subjectTopicTitles.has(item.text.toLowerCase())) ||
-            (item.topicId && !subjectTopicIds.has(item.topicId)),
-        );
-        syllabusItems.push(...customItems);
-
-        const validIds = new Set(syllabusItems.map((item) => item.id));
-        updatedChecked = exam.syllabusChecked.filter((id) => validIds.has(id));
-      } else {
-        syllabusItems = selectedTopicsList.map((t) => ({
-          id: t.id,
-          text: t.title,
-          topicId: t.id,
-        }));
-        updatedChecked = [];
-      }
-    } else {
-      syllabusItems = exam?.syllabus ?? [];
-      updatedChecked = exam?.syllabusChecked ?? [];
-    }
-
-    const payload = {
-      title: title.trim(),
-      subjectId: subjectId || null,
-      date,
-      time: time || null,
-      durationMinutes: Math.max(0, Number(durationMinutes) || 0),
-      venue: venue.trim(),
-      notes: notes.trim(),
-      syllabus: syllabusItems,
-      syllabusChecked: updatedChecked,
-    };
-
-    if (exam) {
-      updateExam(exam.id, payload);
-      toast({
-        kind: 'success',
-        title: 'Exam updated',
-        message:
-          syllabusItems.length > 0
-            ? `${syllabusItems.length} topics in preparation checklist`
-            : undefined,
-      });
-    } else {
-      createExam(payload);
-      toast({
-        kind: 'success',
-        title: 'Exam scheduled',
-        message:
-          syllabusItems.length > 0
-            ? `${syllabusItems.length} topics included in preparation checklist`
-            : 'Scheduled with empty preparation checklist',
-      });
-    }
-    onClose();
+    if (!newSyllabusText.trim()) return;
+    addExamSyllabusItem(examId, newSyllabusText.trim(), undefined, entry.id);
+    setNewSyllabusText('');
   };
 
   return (
-    <Modal open onClose={onClose} title={exam ? 'Edit Exam' : 'Schedule Exam'} size="lg">
-      <form onSubmit={submit} className="space-y-4 p-4">
-        <div>
-          <label className="block label">Exam Title *</label>
-          <input
-            className="input"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="e.g. End Semester Exam - Core Java"
-            required
-            data-autofocus
-          />
-        </div>
-
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div>
-            <label className="block label">Subject</label>
-            <select
-              className="input"
-              value={subjectId}
-              onChange={(e) => handleSubjectChange(e.target.value)}
-            >
-              <option value="">No subject linked</option>
-              {data.subjects
-                .filter((s) => !s.archived)
-                .map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.code} · {s.name}
-                  </option>
-                ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="block label">Exam Date *</label>
-            <input
-              type="date"
-              className="input tabular"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-              required
-            />
-          </div>
-        </div>
-
-        {/* Topic and Module syllabus selector when subject is chosen */}
-        {selectedSubject && (
-          <div className="rounded-card border border-line bg-surface/70 p-3.5 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <BookOpen size={16} className="text-accent shrink-0" />
-                <div>
-                  <span className="text-xs font-semibold text-ink">Exam Syllabus & Topics</span>
-                  <span className="hidden sm:inline ml-2 text-[11px] text-muted">
-                    Choose which modules and topics are in this exam
+    <div className="mt-3 space-y-2 rounded-lg border border-line bg-surface/60 p-3 text-xs animate-fade-in">
+      <div className="space-y-1.5">
+        {entry.syllabus.length === 0 ? (
+          <p className="text-[11px] italic text-muted">No syllabus topics added yet.</p>
+        ) : (
+          entry.syllabus.map((item) => {
+            const isChecked = entry.syllabusChecked.includes(item.id);
+            const topicInfo = subject?.topics.find(
+              (t) => t.id === item.topicId || t.title.toLowerCase() === item.text.toLowerCase(),
+            );
+            return (
+              <div
+                key={item.id}
+                className="group flex items-center justify-between gap-2 rounded p-1 hover:bg-elevated/40"
+              >
+                <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={isChecked}
+                    onChange={() => toggleExamSyllabusItem(examId, item.id, entry.id)}
+                    className="rounded border-line text-accent focus:ring-accent"
+                  />
+                  <span className={cn('truncate text-ink', isChecked && 'text-muted line-through')}>
+                    {item.text}
                   </span>
-                </div>
-              </div>
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="chip text-[11px] font-medium py-0.5 px-2">
-                  {selectedTopicIds.size} of {selectedSubject.topics.length} selected
-                </span>
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs text-xs px-2 py-0.5"
-                  onClick={handleSelectAll}
-                  title="Select all topics"
-                >
-                  Select all
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs text-xs px-2 py-0.5 text-muted hover:text-danger"
-                  onClick={handleDeselectAll}
-                  title="Clear all selected topics"
-                >
-                  Clear all
-                </button>
-              </div>
-            </div>
-
-            {selectedSubject.topics.length === 0 ? (
-              <p className="text-xs text-muted italic p-2 rounded bg-elevated/40 border border-line/50">
-                This subject has no topics in its syllabus yet. You can schedule the exam and add topics directly to the checklist later.
-              </p>
-            ) : (
-              <>
-                {selectedSubject.topics.length > 5 && (
-                  <div className="relative">
-                    <Search
-                      size={13}
-                      className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted pointer-events-none"
-                    />
-                    <input
-                      type="text"
-                      value={topicSearch}
-                      onChange={(e) => setTopicSearch(e.target.value)}
-                      placeholder="Search topics or modules..."
-                      className="input input-sm pl-7 text-xs h-8 w-full"
-                    />
-                  </div>
-                )}
-
-                <div className="max-h-60 overflow-y-auto space-y-2.5 pr-1 divide-y divide-line/30">
-                  {filteredGroups.length === 0 ? (
-                    <p className="text-xs text-muted text-center py-4 italic">
-                      No topics match &ldquo;{topicSearch}&rdquo;
-                    </p>
-                  ) : (
-                    filteredGroups.map((group) => {
-                      const selectedInGroup = group.topics.filter((t) =>
-                        selectedTopicIds.has(t.id),
-                      ).length;
-                      const isAllGroupSelected =
-                        group.topics.length > 0 && selectedInGroup === group.topics.length;
-                      const isGroupPartiallySelected =
-                        selectedInGroup > 0 && !isAllGroupSelected;
-                      const isCollapsed = collapsedModules.has(group.name);
-
-                      return (
-                        <div key={group.name} className="pt-2 first:pt-0 space-y-1.5">
-                          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-elevated/60 border border-line/60">
-                            <label className="flex items-center gap-2 cursor-pointer min-w-0 flex-1 select-none">
-                              <IndeterminateCheckbox
-                                checked={isAllGroupSelected}
-                                indeterminate={isGroupPartiallySelected}
-                                onChange={() => toggleGroup(group)}
-                                className="rounded border-line text-accent focus:ring-accent"
-                              />
-                              <span className="font-semibold text-xs text-ink truncate">
-                                {group.name}
-                              </span>
-                            </label>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <span className="text-[10px] tabular px-1.5 py-0.5 rounded bg-surface border border-line/50 text-muted">
-                                {selectedInGroup}/{group.topics.length}
-                              </span>
-                              <button
-                                type="button"
-                                className="btn-ghost btn-xs h-6 w-6 p-0 text-muted hover:text-ink"
-                                onClick={() => toggleCollapseModule(group.name)}
-                                title={isCollapsed ? 'Expand module' : 'Collapse module'}
-                              >
-                                {isCollapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
-                              </button>
-                            </div>
-                          </div>
-
-                          {!isCollapsed && (
-                            <div className="pl-6 pr-1 grid grid-cols-1 sm:grid-cols-2 gap-1 animate-fade-in">
-                              {group.topics.map((t) => {
-                                const isChecked = selectedTopicIds.has(t.id);
-                                return (
-                                  <label
-                                    key={t.id}
-                                    className={cn(
-                                      'flex items-center gap-2 p-1.5 rounded-md cursor-pointer text-xs transition-colors hover:bg-elevated/50',
-                                      isChecked ? 'text-ink font-medium bg-elevated/20' : 'text-muted',
-                                    )}
-                                  >
-                                    <input
-                                      type="checkbox"
-                                      checked={isChecked}
-                                      onChange={() => toggleTopic(t.id)}
-                                      className="rounded border-line text-accent focus:ring-accent"
-                                    />
-                                    <span className="truncate" title={t.title}>
-                                      {t.title}
-                                    </span>
-                                  </label>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })
+                </label>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {topicInfo?.module && (
+                    <span className="max-w-[120px] truncate rounded border border-line/40 bg-elevated/70 px-1.5 py-0.5 text-[10px] text-muted/70">
+                      {topicInfo.module}
+                    </span>
                   )}
+                  <button
+                    type="button"
+                    className="p-0.5 text-muted opacity-0 hover:text-danger group-hover:opacity-100"
+                    onClick={() => removeExamSyllabusItem(examId, item.id, entry.id)}
+                    title="Remove item"
+                  >
+                    <Trash2 size={12} />
+                  </button>
                 </div>
-
-                {selectedTopicIds.size === 0 && (
-                  <div className="flex items-center gap-2 p-2 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-500 text-xs">
-                    <AlertCircle size={14} className="shrink-0" />
-                    <span>0 topics selected. The exam will be scheduled without initial checklist items.</span>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+              </div>
+            );
+          })
         )}
+      </div>
 
-        <div className="grid gap-3 sm:grid-cols-3">
-          <div>
-            <label className="block label">Start Time</label>
-            <input
-              type="time"
-              className="input tabular"
-              value={time}
-              onChange={(e) => setTime(e.target.value)}
-            />
-          </div>
-
-          <div>
-            <label className="block label">Duration (min)</label>
-            <input
-              type="number"
-              min={10}
-              max={600}
-              className="input tabular"
-              value={durationMinutes}
-              onChange={(e) => setDurationMinutes(e.target.value)}
-            />
-          </div>
-
-          <div>
-            <label className="block label">Venue / Hall</label>
-            <input
-              className="input"
-              value={venue}
-              onChange={(e) => setVenue(e.target.value)}
-              placeholder="e.g. Room 204, Block A"
-            />
-          </div>
-        </div>
-
-        <div>
-          <label className="block label">Instructions / Notes</label>
-          <textarea
-            className="input resize-none"
-            rows={3}
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-            placeholder="Bring scientific calculator, hall ticket, admit card..."
-          />
-        </div>
-
-        <div className="flex justify-end gap-2 pt-2 border-t border-line">
-          <button type="button" className="btn-outline" onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" className="btn-primary">
-            {exam ? 'Save changes' : 'Schedule exam'}
-          </button>
-        </div>
+      <form onSubmit={handleAddSyllabus} className="flex gap-1.5 border-t border-line/40 pt-2">
+        <input
+          type="text"
+          placeholder="Add custom topic or note..."
+          value={newSyllabusText}
+          onChange={(e) => setNewSyllabusText(e.target.value)}
+          className="input input-sm flex-1 py-1 text-xs"
+        />
+        <button type="submit" className="btn-outline btn-xs gap-1">
+          <Plus size={12} /> Add
+        </button>
       </form>
-    </Modal>
+    </div>
   );
 }

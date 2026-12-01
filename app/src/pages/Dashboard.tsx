@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { usePomodoroStore } from '@/store/usePomodoroStore';
 import { cn } from '@/utils/misc';
-import { daysUntil } from '@/utils/time';
+import { getExamDateInfo, getExamEntries } from '@/services/examUtils';
 import { useDataStore } from '@/store/useDataStore';
 import { useUiStore } from '@/store/useUiStore';
 import { useData, useDayMetrics, useIndex, useRangeMetrics, useScore } from '@/hooks/useMetrics';
@@ -73,15 +73,28 @@ export function Dashboard() {
   const alloc = useMemo(() => timeAllocation(day), [day]);
   const habitsDue = habitsDueOn(data.habits, today);
 
-  const upcomingExams = useMemo(
+  const nextExamEntryData = useMemo(() => {
+    const candidates = (data.exams || [])
+      .map((exam) => ({ exam, info: getExamDateInfo(exam, today) }))
+      .filter((x) => x.info.isUpcoming)
+      .sort(
+        (a, b) =>
+          a.info.sortDate.localeCompare(b.info.sortDate) ||
+          a.info.sortTime.localeCompare(b.info.sortTime),
+      );
+    return candidates[0] ?? null;
+  }, [data.exams, today]);
+  const nextExam = nextExamEntryData?.exam ?? null;
+  const nextExamEntry = nextExamEntryData?.info.nextUpcomingEntry ?? null;
+  const nextExamSubject = useMemo(
     () =>
-      (data.exams || [])
-        .filter((e) => e.date >= today)
-        .sort((a, b) => a.date.localeCompare(b.date)),
-    [data.exams, today],
+      nextExamEntry?.subjectId
+        ? data.subjects.find((s) => s.id === nextExamEntry.subjectId) ?? null
+        : null,
+    [data.subjects, nextExamEntry],
   );
-  const nextExam = upcomingExams[0] ?? null;
-  const daysToExam = nextExam ? daysUntil(nextExam.date, today) : null;
+  const nextExamSubjectCount = nextExam ? getExamEntries(nextExam).length : 0;
+  const daysToExam = nextExamEntryData ? nextExamEntryData.info.daysToNext : null;
 
   // Nudge a weekly review in the first two days of a new week. Dismissible for the session.
   const [reviewDismissed, setReviewDismissed] = useState(false);
@@ -355,6 +368,12 @@ export function Dashboard() {
                 <div>
                   <span className="text-xs font-medium text-muted">Next exam</span>
                   <p className="mt-1 text-sm font-semibold text-ink">{nextExam.title}</p>
+                  {nextExamSubject && (
+                    <p className="mt-0.5 text-xs text-muted">
+                      {nextExamSubject.code} · {nextExamSubject.name}
+                      {nextExamSubjectCount > 1 && ` (+${nextExamSubjectCount - 1} more)`}
+                    </p>
+                  )}
                 </div>
                 <span
                   className={cn(
@@ -370,7 +389,11 @@ export function Dashboard() {
                 </span>
               </div>
               <div className="mt-2.5 flex items-center justify-between text-xs text-muted">
-                <span>{nextExam.venue ? `Venue: ${nextExam.venue}` : nextExam.date}</span>
+                <span>
+                  {nextExamEntry?.venue
+                    ? `Venue: ${nextExamEntry.venue}`
+                    : nextExamEntry?.date || nextExam.date}
+                </span>
                 <button
                   type="button"
                   className="text-accent hover:underline inline-flex items-center gap-1"
