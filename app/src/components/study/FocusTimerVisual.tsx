@@ -4,8 +4,14 @@ import { cn } from '@/utils/misc';
 import {
   computeChronometerTicks,
   computeHourglassLevels,
-  computeSnakeSpinePoints,
 } from './timerMath';
+import {
+  computeLivingSnakeSpine,
+  createSnakeWorld,
+  FRUIT_PALETTE,
+  stepSnakeWorld,
+  type TrackFruit,
+} from './snakePhysics';
 import {
   bulbHalfWidthAtY,
   computeConeProfile,
@@ -139,10 +145,94 @@ export function FocusTimerVisual({
 }
 
 /* ==========================================================================
-   1. Zig-Zag Slither Snake Visualizer
+   1. Realistic Walking & Foraging Zig-Zag Snake Visualizer
    ========================================================================== */
 
-const SNAKE_ORBS = 24;
+function drawTrackFruit(
+  ctx: CanvasRenderingContext2D,
+  fruit: TrackFruit,
+  fx: number,
+  fy: number,
+  scaleFactor: number,
+  isDark: boolean,
+) {
+  const pal = FRUIT_PALETTE[fruit.kind];
+  const pop = 0.25 + 0.75 * Math.min(1, fruit.spawnProgress);
+  const r = 4.6 * scaleFactor * pop;
+
+  ctx.save();
+  ctx.translate(fx, fy);
+
+  // Soft ambient fruit glow
+  const glow = ctx.createRadialGradient(0, 0, r * 0.3, 0, 0, r * 2.4);
+  glow.addColorStop(0, toRgba(pal.fill, isDark ? 0.38 : 0.25));
+  glow.addColorStop(1, toRgba(pal.fill, 0));
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 2.4, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (fruit.kind === 'berry') {
+    // Cluster of glossy drupelets
+    const offsets: [number, number, number][] = [
+      [-r * 0.38, r * 0.2, r * 0.54],
+      [r * 0.38, r * 0.2, r * 0.54],
+      [0, -r * 0.32, r * 0.58],
+      [0, r * 0.38, r * 0.5],
+    ];
+    for (const [ox, oy, dr] of offsets) {
+      const g = ctx.createRadialGradient(ox - dr * 0.3, oy - dr * 0.3, 0.2, ox, oy, dr);
+      g.addColorStop(0, pal.highlight);
+      g.addColorStop(0.55, pal.fill);
+      g.addColorStop(1, pal.shade);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(ox, oy, dr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    // 3D sphere / pear body
+    const bodyGrad = ctx.createRadialGradient(-r * 0.35, -r * 0.38, r * 0.12, 0, 0, r * 1.1);
+    bodyGrad.addColorStop(0, pal.highlight);
+    bodyGrad.addColorStop(0.55, pal.fill);
+    bodyGrad.addColorStop(1, pal.shade);
+    ctx.fillStyle = bodyGrad;
+
+    ctx.beginPath();
+    if (fruit.kind === 'pear') {
+      ctx.moveTo(0, -r * 1.15);
+      ctx.bezierCurveTo(r * 0.65, -r * 0.9, r * 1.05, r * 0.15, r * 0.85, r * 0.72);
+      ctx.bezierCurveTo(r * 0.55, r * 1.08, -r * 0.55, r * 1.08, -r * 0.85, r * 0.72);
+      ctx.bezierCurveTo(-r * 1.05, r * 0.15, -r * 0.65, -r * 0.9, 0, -r * 1.15);
+    } else {
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // Crisp specular gloss dot
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.58)';
+    ctx.beginPath();
+    ctx.ellipse(-r * 0.32, -r * 0.35, r * 0.24, r * 0.14, -0.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Tiny curved stem + miniature emerald leaf
+  ctx.strokeStyle = '#6e4c32';
+  ctx.lineWidth = 1.1 * scaleFactor;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(0, -r * 0.88);
+  ctx.quadraticCurveTo(r * 0.18, -r * 1.38, r * 0.42, -r * 1.48);
+  ctx.stroke();
+
+  ctx.fillStyle = pal.leaf;
+  ctx.beginPath();
+  ctx.ellipse(r * 0.46, -r * 1.12, r * 0.44, r * 0.22, -0.48, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
 
 function ZigZagSnakeTimer({
   progress,
@@ -160,6 +250,16 @@ function ZigZagSnakeTimer({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const reducedMotion = useReducedMotion();
   const clamped = Math.min(1, Math.max(0, progress));
+  const worldRef = useRef(createSnakeWorld(clamped));
+  const prevProgressRef = useRef(clamped);
+
+  // Reset eaten fruits & growth if user explicitly resets timer back to 0%
+  useEffect(() => {
+    if (prevProgressRef.current > 0.05 && clamped <= 0.005) {
+      worldRef.current = createSnakeWorld(0);
+    }
+    prevProgressRef.current = clamped;
+  }, [clamped]);
 
   const stateRef = useRef({
     progress: clamped,
@@ -185,17 +285,33 @@ function ZigZagSnakeTimer({
     if (!ctx) return;
 
     let rafId = 0;
-    let phaseTime = 0;
     let lastTs = performance.now();
 
     const render = (now: number) => {
-      const dt = Math.min(0.05, Math.max(0, (now - lastTs) / 1000));
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
 
       const s = stateRef.current;
-      if (!s.reducedMotion) {
-        phaseTime += dt * (s.running ? 2.6 : 0.45);
-      }
+      const palette = readCanvasPalette(s.darkSurface);
+      const snakeBase = s.subjectColor || palette.accent;
+      const cx = size / 2;
+      const cy = size / 2;
+      const waveAmp = size >= 300 ? 8.4 : 6.2;
+      const radius = (size - s.strokeWidth * 2 - waveAmp * 2 - 18) / 2;
+      const scaleFactor = size >= 300 ? 1.18 : 0.96;
+
+      const world = worldRef.current;
+      const stepRes = s.reducedMotion
+        ? { ateFruit: false, approachingFruit: false }
+        : stepSnakeWorld({
+            world,
+            dt,
+            progress: s.progress,
+            running: s.running,
+            cx,
+            cy,
+            radius,
+          });
 
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       const targetPx = Math.round(size * dpr);
@@ -208,156 +324,231 @@ function ZigZagSnakeTimer({
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, size, size);
 
-      const palette = readCanvasPalette(s.darkSurface);
-      const snakeBase = s.subjectColor || palette.accent;
-      const cx = size / 2;
-      const cy = size / 2;
-      const waveAmp = size >= 300 ? 8.5 : 6.4;
-      const radius = (size - s.strokeWidth * 2 - waveAmp * 2 - 14) / 2;
-
-      // 1. Calm orbit ring track
+      // 1. Subtle circular orbit guide track + session progress rim arc
       ctx.beginPath();
       ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(${palette.line}, ${palette.isDark ? 0.65 : 0.75})`;
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = `rgba(${palette.line}, ${palette.isDark ? 0.55 : 0.7})`;
+      ctx.lineWidth = 1.4;
       ctx.setLineDash([2, 6]);
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // 2. Focus orbs along the un-eaten arc ahead of the snake head
-      const spine = computeSnakeSpinePoints({
-        cx,
-        cy,
-        radius,
-        progress: s.progress,
-        phaseTime,
-        segmentCount: 84,
-        waveAmplitude: s.reducedMotion ? waveAmp * 0.55 : waveAmp,
-        waveCycles: 12,
-        maxHalfWidth: Math.max(4.4, s.strokeWidth * 0.56),
-      });
-
-      const headFrac = s.progress;
-      for (let i = 0; i < SNAKE_ORBS; i++) {
-        const frac = i / SNAKE_ORBS;
-        // Hide orbs already behind/under the head; keep remaining ahead orbs visible
-        if (frac <= headFrac + 0.015) continue;
-        // Skip orbs overlapping tail starter region when at very start so tail looks crisp
-        if (headFrac < 0.02 && frac > 0.76) continue;
-
-        const angle = -Math.PI / 2 + frac * Math.PI * 2;
-        const ox = cx + radius * Math.cos(angle);
-        const oy = cy + radius * Math.sin(angle);
-        const distToHead = frac - headFrac;
-        const isNext = distToHead > 0 && distToHead < 1 / SNAKE_ORBS + 0.025;
-        const pulse = isNext && s.running ? 0.8 + 0.4 * Math.sin(now * 0.005) : 1;
-
+      if (s.progress > 0.002) {
+        const arcR = radius + waveAmp + 5;
         ctx.beginPath();
-        ctx.arc(ox, oy, (isNext ? 3.1 : 1.9) * pulse, 0, Math.PI * 2);
-        ctx.fillStyle = toRgba(snakeBase, isNext ? 0.92 : 0.34);
+        ctx.arc(cx, cy, arcR, -Math.PI / 2, -Math.PI / 2 + s.progress * Math.PI * 2);
+        ctx.strokeStyle = toRgba(snakeBase, 0.34);
+        ctx.lineWidth = 1.6;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+      }
+
+      // 2. Botanical fruits sitting along the open path ahead
+      for (let i = 0; i < world.fruits.length; i++) {
+        const f = world.fruits[i];
+        const bobR = radius + (s.reducedMotion ? 0 : Math.sin(f.bobPhase) * 1.4);
+        const fx = cx + bobR * Math.cos(f.angle);
+        const fy = cy + bobR * Math.sin(f.angle);
+        drawTrackFruit(ctx, f, fx, fy, scaleFactor, palette.isDark);
+      }
+
+      // 3. Juicy bite sparks from recently eaten fruits
+      for (let i = 0; i < world.sparks.length; i++) {
+        const sp = world.sparks[i];
+        if (!sp.active) continue;
+        const alpha = Math.max(0, 1 - sp.life / sp.maxLife);
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, sp.radius * scaleFactor, 0, Math.PI * 2);
+        ctx.fillStyle = toRgba(sp.color, alpha * 0.9);
         ctx.fill();
       }
 
-      // 3. Draw organic zig-zag snake polygon
+      // 4. Articulated 3D Zig-Zag Serpent Body
+      const spine = computeLivingSnakeSpine({
+        cx,
+        cy,
+        radius,
+        headAngle: world.headAngle,
+        bodySpan: world.bodySpan,
+        slitherPhase: world.slitherPhase,
+        bulges: world.bulges,
+        segmentCount: 92,
+        waveAmplitude: s.reducedMotion ? waveAmp * 0.55 : waveAmp,
+        waveCycles: 12,
+        maxHalfWidth: Math.max(4.6, s.strokeWidth * 0.58),
+      });
+
       const pts = spine.points;
       if (pts.length > 2) {
+        const traceSnakeBody = (offsetX = 0, offsetY = 0) => {
+          ctx.beginPath();
+          for (let i = 0; i < pts.length; i++) {
+            const p = pts[i];
+            const lx = p.x + p.nx * p.halfWidth + offsetX;
+            const ly = p.y + p.ny * p.halfWidth + offsetY;
+            if (i === 0) ctx.moveTo(lx, ly);
+            else ctx.lineTo(lx, ly);
+          }
+          for (let i = pts.length - 1; i >= 0; i--) {
+            const p = pts[i];
+            const rx = p.x - p.nx * p.halfWidth + offsetX;
+            const ry = p.y - p.ny * p.halfWidth + offsetY;
+            ctx.lineTo(rx, ry);
+          }
+          ctx.closePath();
+        };
+
+        // Soft cast drop shadow beneath the snake body
+        traceSnakeBody(0, 2.8);
+        ctx.fillStyle = `rgba(0, 0, 0, ${palette.isDark ? 0.34 : 0.14})`;
+        ctx.fill();
+
+        // Main 3D shaded reptile body contour + subtle rim outline
         ctx.save();
-        ctx.shadowColor = toRgba(snakeBase, s.running ? 0.36 : 0.16);
-        ctx.shadowBlur = s.running ? 12 : 5;
-
-        ctx.beginPath();
-        // Left contour: tail -> head
-        for (let i = 0; i < pts.length; i++) {
-          const p = pts[i];
-          const lx = p.x + p.nx * p.halfWidth;
-          const ly = p.y + p.ny * p.halfWidth;
-          if (i === 0) ctx.moveTo(lx, ly);
-          else ctx.lineTo(lx, ly);
-        }
-        // Right contour: head -> tail
-        for (let i = pts.length - 1; i >= 0; i--) {
-          const p = pts[i];
-          const rx = p.x - p.nx * p.halfWidth;
-          const ry = p.y - p.ny * p.halfWidth;
-          ctx.lineTo(rx, ry);
-        }
-        ctx.closePath();
-
+        ctx.shadowColor = toRgba(snakeBase, s.running ? 0.28 : 0.14);
+        ctx.shadowBlur = s.running ? 10 : 4;
+        traceSnakeBody();
         const tail = pts[0];
         const head = pts[pts.length - 1];
-        const grad = ctx.createLinearGradient(tail.x, tail.y, head.x, head.y);
-        grad.addColorStop(0, toRgba(snakeBase, 0.38));
-        grad.addColorStop(0.35, toRgba(snakeBase, 0.82));
-        grad.addColorStop(1, toRgba(snakeBase, 1));
-        ctx.fillStyle = grad;
+        const bodyGrad = ctx.createLinearGradient(tail.x, tail.y, head.x, head.y);
+        bodyGrad.addColorStop(0, shadeRgba(snakeBase, -34, 0.72));
+        bodyGrad.addColorStop(0.4, shadeRgba(snakeBase, -8, 0.94));
+        bodyGrad.addColorStop(1, shadeRgba(snakeBase, 14, 1));
+        ctx.fillStyle = bodyGrad;
         ctx.fill();
         ctx.restore();
 
-        // 4. Subtle dorsal scale markings along the spine
-        for (let i = 8; i < pts.length - 4; i += 5) {
+        ctx.strokeStyle = shadeRgba(snakeBase, -64, 0.42);
+        ctx.lineWidth = 0.9;
+        traceSnakeBody();
+        ctx.stroke();
+
+        // Luminous dorsal tubular spine highlight
+        ctx.beginPath();
+        for (let i = 4; i < pts.length - 1; i++) {
           const p = pts[i];
+          const hx = p.x - p.nx * p.halfWidth * 0.18;
+          const hy = p.y - p.ny * p.halfWidth * 0.18;
+          if (i === 4) ctx.moveTo(hx, hy);
+          else ctx.lineTo(hx, hy);
+        }
+        ctx.strokeStyle = shadeRgba(snakeBase, 68, 0.34);
+        ctx.lineWidth = Math.max(1.5, s.strokeWidth * 0.24);
+        ctx.lineCap = 'round';
+        ctx.stroke();
+
+        // Overlapping diamond / chevron scale markings along the spine
+        for (let i = 7; i < pts.length - 4; i += 4) {
+          const p = pts[i];
+          const sw = p.halfWidth * 0.62;
+          ctx.save();
+          ctx.translate(p.x, p.y);
+          ctx.rotate(p.tangentAngle);
           ctx.beginPath();
-          ctx.arc(p.x, p.y, Math.max(0.8, p.halfWidth * 0.28), 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(${palette.surface}, 0.35)`;
+          ctx.moveTo(sw * 0.85, 0);
+          ctx.lineTo(-sw * 0.35, -sw * 0.68);
+          ctx.lineTo(-sw * 0.1, 0);
+          ctx.lineTo(-sw * 0.35, sw * 0.68);
+          ctx.closePath();
+          ctx.fillStyle =
+            i % 8 === 3
+              ? shadeRgba(snakeBase, -68, 0.36)
+              : shadeRgba(snakeBase, 56, 0.24);
           ctx.fill();
+          ctx.restore();
         }
 
-        // 5. Sculpted Snake Head aligned with instantaneous slither tangent
+        // 5. Sculpted Realistic Viper Head aligned with instantaneous tangent
         ctx.save();
         ctx.translate(head.x, head.y);
         ctx.rotate(head.tangentAngle);
 
-        const headScale = Math.max(0.95, s.strokeWidth / 9);
+        const lungeScale = 1 + world.biteGlow * 0.18;
+        const headScale = Math.max(0.95, s.strokeWidth / 9) * lungeScale;
         ctx.scale(headScale, headScale);
 
-        // Periodic calm forked tongue flick (~every 3s while running)
+        // Eager forked crimson tongue flick (triggers near fruits or periodically while walking)
         if (s.running && !s.reducedMotion) {
-          const cycle = (now % 3200) / 3200;
-          if (cycle < 0.24) {
-            const ext = Math.sin((cycle / 0.24) * Math.PI);
-            const tipX = 7 + ext * 5.2;
+          const cycle = (now % 2800) / 2800;
+          const activeFlick = stepRes.approachingFruit || world.biteGlow > 0.2 || cycle < 0.26;
+          if (activeFlick) {
+            const ext = stepRes.approachingFruit
+              ? 0.55 + 0.45 * Math.sin(now * 0.022)
+              : Math.sin((cycle / 0.26) * Math.PI);
+            const tipX = 7.4 + Math.max(0, ext) * 5.6;
             ctx.beginPath();
-            ctx.moveTo(6.5, 0);
+            ctx.moveTo(6.8, 0);
             ctx.lineTo(tipX, 0);
-            ctx.lineTo(tipX + 2, -1.6);
+            ctx.lineTo(tipX + 2.2, -1.7);
             ctx.moveTo(tipX, 0);
-            ctx.lineTo(tipX + 2, 1.6);
-            ctx.strokeStyle = 'rgba(224, 92, 92, 0.9)';
+            ctx.lineTo(tipX + 2.2, 1.7);
+            ctx.strokeStyle = 'rgba(226, 78, 78, 0.94)';
             ctx.lineWidth = 1.25;
             ctx.lineCap = 'round';
             ctx.stroke();
           }
         }
 
-        // Diamond-oval head
+        // Subtle head cast shadow
         ctx.beginPath();
-        ctx.moveTo(8.2, 0);
-        ctx.bezierCurveTo(6.2, -4.6, -1.5, -5.8, -5.5, -3.4);
-        ctx.bezierCurveTo(-7.2, -1.5, -7.2, 1.5, -5.5, 3.4);
-        ctx.bezierCurveTo(-1.5, 5.8, 6.2, 4.6, 8.2, 0);
+        ctx.moveTo(8.8, 1.5);
+        ctx.bezierCurveTo(6.5, -3.5, -1.5, -4.8, -5.8, -2.4);
+        ctx.bezierCurveTo(-7.6, 0, -7.6, 3, -5.8, 5);
+        ctx.bezierCurveTo(-1.5, 7.2, 6.5, 6, 8.8, 1.5);
         ctx.closePath();
-        ctx.fillStyle = snakeBase;
+        ctx.fillStyle = `rgba(0, 0, 0, ${palette.isDark ? 0.35 : 0.16})`;
         ctx.fill();
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.22)';
-        ctx.lineWidth = 0.9;
+
+        // Sculpted viper head silhouette with dimensional shading
+        const headGrad = ctx.createRadialGradient(2.2, -1.2, 0.6, 0, 0, 9.5);
+        headGrad.addColorStop(0, shadeRgba(snakeBase, 38, 1));
+        headGrad.addColorStop(0.65, snakeBase);
+        headGrad.addColorStop(1, shadeRgba(snakeBase, -44, 1));
+
+        ctx.beginPath();
+        ctx.moveTo(8.8, 0);
+        ctx.bezierCurveTo(6.5, -5.0, -1.5, -6.4, -5.8, -3.8);
+        ctx.bezierCurveTo(-7.6, -1.6, -7.6, 1.6, -5.8, 3.8);
+        ctx.bezierCurveTo(-1.5, 6.4, 6.5, 5.0, 8.8, 0);
+        ctx.closePath();
+        ctx.fillStyle = headGrad;
+        ctx.fill();
+        ctx.strokeStyle = shadeRgba(snakeBase, -72, 0.55);
+        ctx.lineWidth = 0.95;
         ctx.stroke();
 
-        // Nostrils
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+        // Brow ridge highlight & head crown scale mark
+        ctx.fillStyle = shadeRgba(snakeBase, 58, 0.34);
         ctx.beginPath();
-        ctx.arc(5.4, -1.2, 0.48, 0, Math.PI * 2);
-        ctx.arc(5.4, 1.2, 0.48, 0, Math.PI * 2);
+        ctx.ellipse(-1.4, 0, 3.2, 1.35, 0, 0, Math.PI * 2);
         ctx.fill();
 
-        // Eyes with white glint
-        for (const ey of [-2.85, 2.85]) {
+        // Nostrils
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+        ctx.beginPath();
+        ctx.arc(5.9, -1.25, 0.48, 0, Math.PI * 2);
+        ctx.arc(5.9, 1.25, 0.48, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Golden-amber reptile eyes with dark slit pupils & white corneal glint
+        for (const ey of [-3.0, 3.0]) {
           ctx.beginPath();
-          ctx.arc(1.2, ey, 1.45, 0, Math.PI * 2);
-          ctx.fillStyle = '#121316';
+          ctx.arc(1.2, ey, 1.65, 0, Math.PI * 2);
+          ctx.fillStyle = '#e7b84a';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(0, 0, 0, 0.4)';
+          ctx.lineWidth = 0.4;
+          ctx.stroke();
+
+          // Vertical slit pupil
+          ctx.beginPath();
+          ctx.ellipse(1.25, ey, 0.45, 1.1, 0, 0, Math.PI * 2);
+          ctx.fillStyle = '#101114';
           ctx.fill();
 
+          // Corneal catchlight
           ctx.beginPath();
-          ctx.arc(1.6, ey - 0.35, 0.55, 0, Math.PI * 2);
+          ctx.arc(1.75, ey - 0.45, 0.48, 0, Math.PI * 2);
           ctx.fillStyle = '#ffffff';
           ctx.fill();
         }
@@ -375,7 +566,7 @@ function ZigZagSnakeTimer({
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [size, reducedMotion, running, clamped, subjectColor, darkSurface]);
+  }, [size, reducedMotion, running, subjectColor, darkSurface]);
 
   return (
     <div
