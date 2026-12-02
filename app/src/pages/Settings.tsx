@@ -27,6 +27,7 @@ import { useSyncStore } from '@/store/useSyncStore';
 import { useUiStore } from '@/store/useUiStore';
 import { useData } from '@/hooks/useMetrics';
 import { Card, CardHeader, PageHeader } from '@/components/ui/Primitives';
+import { DriveSyncOverlay } from '@/components/ui/DriveSyncOverlay';
 import { GoogleMark } from '@/components/ui/GoogleMark';
 import {
   connectGoogleDrive,
@@ -424,6 +425,17 @@ function GoogleDriveSyncCard() {
           </div>
         </div>
       )}
+      <DriveSyncOverlay
+        open={busy !== null}
+        title={
+          busy === 'connect'
+            ? 'Connecting Google Drive…'
+            : busy === 'restore'
+              ? 'Restoring from Google Drive…'
+              : 'Backing up to Google Drive…'
+        }
+        subtitle="Please wait while Google Drive sync completes."
+      />
     </CollapsibleSectionCard>
   );
 }

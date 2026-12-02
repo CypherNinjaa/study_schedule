@@ -1,4 +1,5 @@
-import { useSyncExternalStore } from 'react';
+import { useState, useSyncExternalStore } from 'react';
+import { DriveSyncOverlay } from '@/components/ui/DriveSyncOverlay';
 import {
   AlertCircle,
   Check,
@@ -53,35 +54,43 @@ function SaveIndicator() {
   const hasFile = storageMode === 'file';
   const hasGist = Boolean(syncConfig);
   const hasDrive = Boolean(driveState.session);
+  const [manualSyncing, setManualSyncing] = useState(false);
 
   const triggerManualSync = async () => {
-    await saveNow();
-    if (hasGist) {
-      await syncNow('auto');
-    }
-    if (hasDrive && data) {
-      const res = await syncWorkspaceWithDrive({
-        getData: () => useDataStore.getState().data,
-        applyRemote: (remote) => useDataStore.getState().applyDriveWorkspace(remote),
-        mode: 'auto',
-      });
-      if (res.ok) {
-        toast({
-          kind: 'success',
-          title:
-            res.action === 'pulled'
-              ? 'Updated from Google Drive'
-              : res.action === 'merged'
-                ? 'Merged local & Google Drive'
-                : 'Synced to Google Drive',
-          message:
-            res.action === 'pulled'
-              ? 'Loaded latest changes from your other device.'
-              : 'Google Drive productivity-data.json is up to date.',
-        });
-      } else {
-        toast({ kind: 'error', title: 'Google Drive sync failed', message: res.error });
+    if (manualSyncing) return;
+    if (hasDrive) setManualSyncing(true);
+    try {
+      await saveNow();
+      if (hasGist) {
+        await syncNow('auto');
       }
+      if (hasDrive && data) {
+        const res = await syncWorkspaceWithDrive({
+          getData: () => useDataStore.getState().data,
+          applyRemote: (remote) => useDataStore.getState().applyDriveWorkspace(remote),
+          mode: 'auto',
+          forceReconcileMaterials: true,
+        });
+        if (res.ok) {
+          toast({
+            kind: 'success',
+            title:
+              res.action === 'pulled'
+                ? 'Updated from Google Drive'
+                : res.action === 'merged'
+                  ? 'Merged local & Google Drive'
+                  : 'Synced to Google Drive',
+            message:
+              res.action === 'pulled'
+                ? 'Loaded latest changes from your other device.'
+                : 'Google Drive productivity-data.json is up to date.',
+          });
+        } else {
+          toast({ kind: 'error', title: 'Google Drive sync failed', message: res.error });
+        }
+      }
+    } finally {
+      setManualSyncing(false);
     }
   };
 
@@ -222,15 +231,23 @@ function SaveIndicator() {
   }
 
   return (
-    <button
-      type="button"
-      onClick={() => void triggerManualSync()}
-      className="chip gap-1.5 transition-colors hover:bg-elevated hover:text-ink cursor-pointer"
-      title={title}
-    >
-      {icon}
-      <span className="hidden sm:inline">{label}</span>
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={() => void triggerManualSync()}
+        disabled={manualSyncing}
+        className="chip gap-1.5 transition-colors hover:bg-elevated hover:text-ink cursor-pointer"
+        title={title}
+      >
+        {icon}
+        <span className="hidden sm:inline">{label}</span>
+      </button>
+      <DriveSyncOverlay
+        open={manualSyncing}
+        title="Syncing with Google Drive…"
+        subtitle="Updating your workspace & study materials."
+      />
+    </>
   );
 }
 

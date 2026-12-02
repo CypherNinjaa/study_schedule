@@ -30,6 +30,7 @@ import { useDataStore } from '@/store/useDataStore';
 import { useData } from '@/hooks/useMetrics';
 import { useFeedbackStore } from '@/store/useFeedbackStore';
 import { Card, PageHeader, StatCard } from '@/components/ui/Primitives';
+import { DriveSyncOverlay } from '@/components/ui/DriveSyncOverlay';
 import { GoogleMark } from '@/components/ui/GoogleMark';
 import { Modal } from '@/components/ui/Modal';
 import { FolderExplorer } from '@/components/materials/FolderExplorer';
@@ -113,6 +114,7 @@ export function Materials() {
   const [selectedMaterialId, setSelectedMaterialId] = useState<string | null>(null);
   const [openWithTarget, setOpenWithTarget] = useState<OpenWithTarget | null>(null);
   const [driveConnecting, setDriveConnecting] = useState(false);
+  const [manualSyncing, setManualSyncing] = useState(false);
 
   const driveState = useSyncExternalStore(
     subscribeDriveState,
@@ -124,34 +126,39 @@ export function Materials() {
 
   const syncMaterialsWithDrive = useCallback(
     async (opts?: { silent?: boolean; forceReconcile?: boolean }) => {
-      const res = await syncWorkspaceWithDrive({
-        getData: () => useDataStore.getState().data,
-        applyRemote: (remote) => useDataStore.getState().applyDriveWorkspace(remote),
-        mode: 'auto',
-        silent: opts?.silent,
-        forceReconcileMaterials: opts?.forceReconcile ?? true,
-      });
-      if (!opts?.silent) {
-        if (!res.ok) {
-          toast({
-            kind: 'error',
-            title: 'Google Drive sync failed',
-            message: res.error || 'Could not sync materials.',
-          });
-        } else {
-          const totalCount =
-            res.totalMaterials ?? useDataStore.getState().data?.studyMaterials.length ?? 0;
-          toast({
-            kind: 'success',
-            title: 'Google Drive synced',
-            message:
-              (res.addedMaterials ?? 0) > 0
-                ? `Found ${res.addedMaterials} Drive material(s). Total ${totalCount} items.`
-                : `${totalCount} study material(s) up to date across devices.`,
-          });
+      if (!opts?.silent) setManualSyncing(true);
+      try {
+        const res = await syncWorkspaceWithDrive({
+          getData: () => useDataStore.getState().data,
+          applyRemote: (remote) => useDataStore.getState().applyDriveWorkspace(remote),
+          mode: 'auto',
+          silent: opts?.silent,
+          forceReconcileMaterials: opts?.forceReconcile ?? true,
+        });
+        if (!opts?.silent) {
+          if (!res.ok) {
+            toast({
+              kind: 'error',
+              title: 'Google Drive sync failed',
+              message: res.error || 'Could not sync materials.',
+            });
+          } else {
+            const totalCount =
+              res.totalMaterials ?? useDataStore.getState().data?.studyMaterials.length ?? 0;
+            toast({
+              kind: 'success',
+              title: 'Google Drive synced',
+              message:
+                (res.addedMaterials ?? 0) > 0
+                  ? `Found ${res.addedMaterials} Drive material(s). Total ${totalCount} items.`
+                  : `${totalCount} study material(s) up to date across devices.`,
+            });
+          }
         }
+        return res;
+      } finally {
+        if (!opts?.silent) setManualSyncing(false);
       }
-      return res;
     },
     [toast],
   );
@@ -665,6 +672,12 @@ export function Materials() {
       )}
 
       <OpenWithModal target={openWithTarget} onClose={() => setOpenWithTarget(null)} />
+
+      <DriveSyncOverlay
+        open={driveConnecting || manualSyncing}
+        title={driveConnecting ? 'Connecting Google Drive…' : 'Syncing with Google Drive…'}
+        subtitle="Please wait while Google Drive sync completes."
+      />
     </div>
   );
 }
