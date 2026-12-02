@@ -63,7 +63,7 @@ export function Goals() {
         }
       />
 
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className="grid grid-cols-3 gap-2 sm:gap-3">
         <StatCard icon={<Target size={18} />} label="Active" value={activeCount} hint="In progress right now" />
         <StatCard icon={<CheckCircle2 size={18} />} label="Completed" value={doneCount} hint={`+${XP_RULES.goalCompleted} XP each`} tone="var(--c-ok)" />
         <StatCard icon={<Flag size={18} />} label="Due this week" value={dueSoon} hint="Deadline within 7 days" tone="var(--c-warn)" />

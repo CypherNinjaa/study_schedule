@@ -337,10 +337,10 @@ export function DayTimeline({ date, showHeader = true }: { date: ISODate; showHe
   }, [view, date]);
 
   return (
-    <div className="flex flex-1 flex-col h-full justify-between">
+    <div className="flex min-w-0 flex-1 flex-col h-full justify-between">
       {/* Integrated Single Header */}
       {showHeader && (
-        <div className="flex items-center justify-between border-b border-line px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
           <div className="min-w-0">
             <h3 className="section-title text-xs font-semibold">Timeline</h3>
             <p className="text-[11px] text-muted">
@@ -460,7 +460,7 @@ export function DayTimeline({ date, showHeader = true }: { date: ISODate; showHe
                         className="h-4 w-1 shrink-0 rounded-full"
                         style={{ background: item.subjectColor ?? 'rgb(var(--accent))' }}
                       />
-                      <span className="w-16 shrink-0 text-xs font-semibold tabular text-ink">
+                      <span className="w-14 shrink-0 text-xs font-semibold tabular text-ink sm:w-16">
                         {formatHHMM12(minutesToHHMM(item.startMin))}
                       </span>
                       <span className="text-[10px] tabular text-faint">

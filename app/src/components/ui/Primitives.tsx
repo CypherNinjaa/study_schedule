@@ -7,7 +7,7 @@ export function Card({
   ...rest
 }: { className?: string; children: ReactNode } & React.HTMLAttributes<HTMLDivElement>) {
   return (
-    <div className={cn('card', className)} {...rest}>
+    <div className={cn('card min-w-0', className)} {...rest}>
       {children}
     </div>
   );
@@ -134,19 +134,26 @@ export function StatCard({
       type={onClick ? 'button' : undefined}
       onClick={onClick}
       className={cn(
-        'card flex items-start gap-3 p-4 text-left transition-colors',
+        'card min-w-0 flex flex-col justify-center gap-1 px-2.5 py-2 text-left transition-colors sm:flex-row sm:items-start sm:gap-3 sm:p-4',
         onClick && 'hover:bg-elevated',
       )}
     >
       {icon && (
-        <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl bg-elevated border border-line/50 text-muted">
+        <span className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-ctl border border-line/50 bg-elevated text-muted sm:mt-0.5 sm:flex">
           {icon}
         </span>
       )}
       <div className="min-w-0 flex-1">
-        <p className="text-xs font-medium text-muted">{label}</p>
-        <p className="mt-0.5 truncate text-xl font-semibold tabular text-ink">{value}</p>
-        {hint && <p className="mt-0.5 truncate text-xs text-muted tabular">{hint}</p>}
+        <div className="flex items-center gap-1 sm:block">
+          {icon && (
+            <span className="shrink-0 text-muted [&_svg]:h-3 [&_svg]:w-3 sm:hidden" aria-hidden>
+              {icon}
+            </span>
+          )}
+          <p className="truncate text-[10px] font-medium leading-tight text-muted sm:text-xs">{label}</p>
+        </div>
+        <p className="mt-0.5 truncate text-base font-semibold leading-tight tabular text-ink sm:text-xl">{value}</p>
+        {hint && <p className="mt-0.5 hidden truncate text-xs text-muted tabular sm:block">{hint}</p>}
       </div>
     </Wrapper>
   );
@@ -164,7 +171,10 @@ export function Segmented<T extends string>({
   size?: 'sm' | 'md';
 }) {
   return (
-    <div className="inline-flex rounded-ctl border border-line bg-surface p-0.5" role="tablist">
+    <div
+      className="inline-flex max-w-full overflow-x-auto rounded-ctl border border-line bg-surface p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      role="tablist"
+    >
       {options.map((o) => (
         <button
           key={o.value}
@@ -173,7 +183,7 @@ export function Segmented<T extends string>({
           aria-selected={value === o.value}
           onClick={() => onChange(o.value)}
           className={cn(
-            'rounded-[7px] font-medium transition-colors',
+            'whitespace-nowrap rounded-[7px] font-medium transition-colors',
             size === 'sm' ? 'px-2 py-1 text-xs' : 'px-3 py-1.5 text-sm',
             value === o.value ? 'bg-accent text-white' : 'text-muted hover:text-ink',
           )}

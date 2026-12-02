@@ -190,7 +190,7 @@ export function Library() {
       />
 
       {/* Statistics row */}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2 sm:gap-3 lg:grid-cols-4">
         <StatCard
           icon={<FolderOpen size={18} />}
           label="Total books"

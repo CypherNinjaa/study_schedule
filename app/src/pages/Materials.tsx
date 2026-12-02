@@ -495,16 +495,16 @@ export function Materials() {
         />
       ) : (
         <>
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-3 gap-2 sm:gap-3">
             <StatCard
               icon={<FolderOpen size={18} />}
-              label="Total materials"
+              label="Total"
               value={materials.length}
               hint="Notes, PDFs, folders, links"
             />
             <StatCard
               icon={<FileText size={18} />}
-              label="PDFs & documents"
+              label="PDFs & docs"
               value={materials.filter((m) => m.type === 'pdf' || m.type === 'other').length}
               hint="Readings & slides"
               tone="var(--c-study)"
@@ -519,55 +519,23 @@ export function Materials() {
           </div>
 
           {/* Filter and search bar */}
-          <Card className="p-3">
-            <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-              <div className="flex flex-1 flex-wrap items-center gap-2">
-                <div className="relative min-w-[200px] flex-1 max-w-xs">
-                  <Search
-                    size={14}
-                    className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Search materials, tags..."
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    className="input input-sm pl-8 text-xs"
-                  />
-                </div>
-
-                <select
-                  className="input input-sm text-xs w-auto"
-                  value={selectedSubject}
-                  onChange={(e) => setSelectedSubject(e.target.value)}
-                >
-                  <option value="">All Subjects</option>
-                  {data.subjects
-                    .filter((s) => !s.archived)
-                    .map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.code} · {s.name}
-                      </option>
-                    ))}
-                </select>
-
-                <select
-                  className="input input-sm text-xs w-auto"
-                  value={selectedType}
-                  onChange={(e) => setSelectedType(e.target.value)}
-                >
-                  <option value="all">All Types</option>
-                  <option value="pdf">PDFs</option>
-                  <option value="video">Videos</option>
-                  <option value="audio">Audio</option>
-                  <option value="image">Images</option>
-                  <option value="link">Web Links</option>
-                  <option value="folder">Folders</option>
-                  <option value="other">Other</option>
-                </select>
+          <Card className="p-2.5 sm:p-3">
+            <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 md:flex md:gap-3">
+              <div className="relative min-w-0 flex-1 md:max-w-xs">
+                <Search
+                  size={14}
+                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted"
+                />
+                <input
+                  type="text"
+                  placeholder="Search materials, tags..."
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  className="input input-sm pl-8 text-xs"
+                />
               </div>
 
-              <div className="flex items-center gap-1 shrink-0 border-t border-line pt-2 md:border-t-0 md:pt-0">
+              <div className="flex items-center gap-1 shrink-0 md:order-3 md:ml-auto">
                 <button
                   type="button"
                   className={cn(
@@ -590,6 +558,38 @@ export function Materials() {
                 >
                   <LayoutList size={15} />
                 </button>
+              </div>
+
+              <div className="col-span-2 grid grid-cols-2 gap-2 md:order-2 md:flex md:items-center">
+                <select
+                  className="input input-sm min-w-0 w-full text-xs md:w-auto"
+                  value={selectedSubject}
+                  onChange={(e) => setSelectedSubject(e.target.value)}
+                >
+                  <option value="">All Subjects</option>
+                  {data.subjects
+                    .filter((s) => !s.archived)
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.code} · {s.name}
+                      </option>
+                    ))}
+                </select>
+
+                <select
+                  className="input input-sm min-w-0 w-full text-xs md:w-auto"
+                  value={selectedType}
+                  onChange={(e) => setSelectedType(e.target.value)}
+                >
+                  <option value="all">All Types</option>
+                  <option value="pdf">PDFs</option>
+                  <option value="video">Videos</option>
+                  <option value="audio">Audio</option>
+                  <option value="image">Images</option>
+                  <option value="link">Web Links</option>
+                  <option value="folder">Folders</option>
+                  <option value="other">Other</option>
+                </select>
               </div>
             </div>
           </Card>

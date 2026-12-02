@@ -465,9 +465,9 @@ export function FolderExplorer({
       aria-label={`Folder explorer for ${material.title}`}
     >
       {/* Top Breadcrumb & Toolbar */}
-      <Card className="p-3.5 space-y-3">
+      <Card className="p-3 sm:p-3.5 space-y-2.5 sm:space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
+          <div className="order-1 flex items-center gap-1.5 shrink-0">
             <button type="button" className="btn-outline btn-xs gap-1 shrink-0" onClick={onBack}>
               <ArrowLeft size={13} /> Materials
             </button>
@@ -482,50 +482,50 @@ export function FolderExplorer({
             >
               <ArrowUp size={14} />
             </button>
-
-            {/* Breadcrumb path */}
-            <nav
-              aria-label="Folder breadcrumb"
-              className="flex items-center gap-1 overflow-x-auto rounded-ctl border border-line bg-elevated/60 px-2.5 py-1 text-xs min-w-0"
-            >
-              <button
-                type="button"
-                onClick={() => void navigateToLevel(-1)}
-                className={cn(
-                  'flex items-center gap-1.5 whitespace-nowrap font-medium transition-colors',
-                  depth === 0 ? 'text-accent' : 'text-muted hover:text-ink',
-                )}
-              >
-                {isCloudFolder ? (
-                  <Cloud size={13} className="text-sky-400 shrink-0" />
-                ) : (
-                  <FolderOpen size={13} className="text-amber-500 shrink-0" />
-                )}
-                <span>{material.title}</span>
-              </button>
-
-              {breadcrumbs.map((seg, idx) => {
-                const isLast = idx === breadcrumbs.length - 1;
-                return (
-                  <div key={`${seg.name}-${idx}`} className="flex items-center gap-1 shrink-0">
-                    <ChevronRight size={12} className="text-faint" />
-                    <button
-                      type="button"
-                      onClick={() => void navigateToLevel(idx)}
-                      className={cn(
-                        'whitespace-nowrap rounded px-1 py-0.5 transition-colors',
-                        isLast ? 'font-semibold text-accent' : 'text-muted hover:text-ink',
-                      )}
-                    >
-                      {seg.name}
-                    </button>
-                  </div>
-                );
-              })}
-            </nav>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          {/* Breadcrumb path — full-width second row on mobile so folder names never clip */}
+          <nav
+            aria-label="Folder breadcrumb"
+            className="order-3 sm:order-2 flex w-full sm:w-auto sm:flex-1 items-center gap-1 overflow-x-auto rounded-ctl border border-line bg-elevated/60 px-2.5 py-1.5 sm:py-1 text-xs min-w-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
+            <button
+              type="button"
+              onClick={() => void navigateToLevel(-1)}
+              className={cn(
+                'flex items-center gap-1.5 whitespace-nowrap font-medium transition-colors',
+                depth === 0 ? 'text-accent' : 'text-muted hover:text-ink',
+              )}
+            >
+              {isCloudFolder ? (
+                <Cloud size={13} className="text-sky-400 shrink-0" />
+              ) : (
+                <FolderOpen size={13} className="text-amber-500 shrink-0" />
+              )}
+              <span>{material.title}</span>
+            </button>
+
+            {breadcrumbs.map((seg, idx) => {
+              const isLast = idx === breadcrumbs.length - 1;
+              return (
+                <div key={`${seg.name}-${idx}`} className="flex items-center gap-1 shrink-0">
+                  <ChevronRight size={12} className="text-faint" />
+                  <button
+                    type="button"
+                    onClick={() => void navigateToLevel(idx)}
+                    className={cn(
+                      'whitespace-nowrap rounded px-1 py-0.5 transition-colors',
+                      isLast ? 'font-semibold text-accent' : 'text-muted hover:text-ink',
+                    )}
+                  >
+                    {seg.name}
+                  </button>
+                </div>
+              );
+            })}
+          </nav>
+
+          <div className="order-2 sm:order-3 flex items-center gap-1.5 shrink-0">
             {(isCloudFolder ? currentDriveFolderId : currentLocalHandle) && (
               <button
                 type="button"
@@ -568,8 +568,8 @@ export function FolderExplorer({
 
         {/* Search + Sort + View controls */}
         {status === 'ready' && (
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-line/60">
-            <div className="relative flex-1 min-w-[200px] max-w-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-line/60">
+            <div className="relative min-w-0 w-full sm:flex-1 sm:max-w-sm">
               <Search
                 size={14}
                 className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted"
@@ -583,7 +583,7 @@ export function FolderExplorer({
               />
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex w-full items-center justify-between gap-2 sm:w-auto">
               <select
                 className="input h-8 text-xs w-auto"
                 value={sortBy}

@@ -117,7 +117,7 @@ export default function Analytics() {
         action={<Segmented value={rangeKey} onChange={setRangeKey} options={RANGES} />}
       />
 
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2 sm:gap-3 lg:grid-cols-4">
         <StatCard
           label="Average score"
           value={avgScore}

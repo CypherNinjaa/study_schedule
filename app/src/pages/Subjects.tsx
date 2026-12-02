@@ -68,7 +68,7 @@ export function Subjects() {
         }
       />
 
-      <div className="grid gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 sm:gap-3">
         <StatCard icon={<BookOpen size={18} />} label="Subjects" value={activeSubjects.length} hint="Not archived" />
         <StatCard
           icon={<Check size={18} />}
