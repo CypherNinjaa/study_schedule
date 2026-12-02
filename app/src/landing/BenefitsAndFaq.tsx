@@ -656,6 +656,16 @@ export function BenefitsAndFaq({ onLaunchStudyOS }: BenefitsAndFaqProps) {
                   </a>
                 </li>
                 <li>
+                  <a href="/privacy/" className="transition-colors hover:text-[#141413]">
+                    Privacy Policy
+                  </a>
+                </li>
+                <li>
+                  <a href="/terms/" className="transition-colors hover:text-[#141413]">
+                    Terms of Service
+                  </a>
+                </li>
+                <li>
                   <a
                     href="https://github.com/CypherNinjaa/study_schedule"
                     target="_blank"

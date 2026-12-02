@@ -59,6 +59,8 @@ export default defineConfig({
           /^\/timetable-maker\/?/,
           /^\/exam-planner\/?/,
           /^\/guides(\/|$)/,
+          /^\/privacy(\/|$)/,
+          /^\/terms(\/|$)/,
           /^\/robots\.txt$/,
           /^\/sitemap\.xml$/,
           /^\/llms\.txt$/,

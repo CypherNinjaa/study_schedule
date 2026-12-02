@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const SITE_URL = 'https://study.vikashin.tech';
-const LAST_MOD = '2026-11-21';
+const LAST_MOD = '2026-12-02';
 const OG_IMAGE = `${SITE_URL}/landing/og-cover.png`;
 
 function escapeHtml(value) {
@@ -294,6 +294,8 @@ function renderShell({
             <ul class="footer-list">
               <li><a href="/studyos/?launch=1">Launch StudyOS</a></li>
               <li><a href="/docs/index.html">Offline Documentation (31)</a></li>
+              <li><a href="/privacy/">Privacy Policy</a></li>
+              <li><a href="/terms/">Terms of Service</a></li>
               <li><a href="https://github.com/CypherNinjaa/study_schedule" target="_blank" rel="noreferrer">GitHub (MIT License)</a></li>
               <li><a href="/llms.txt">llms.txt</a></li>
             </ul>
@@ -989,6 +991,139 @@ export function generateSeoPages(distDir) {
     });
 
     writeFileEnsureDir(path.join(distDir, 'guides', article.slug, 'index.html'), html);
+  }
+
+  // 6b. Emit Legal Pages (/privacy/ & /terms/) required for Google OAuth Branding
+  const LEGAL_PAGES = [
+    {
+      slug: 'privacy',
+      eyebrow: 'Privacy Policy',
+      headline: 'Privacy Policy — StudyOS',
+      title: 'Privacy Policy — StudyOS (Study Schedule)',
+      description:
+        'How StudyOS handles local workspace files, browser storage, optional GitHub Gist sync, and Google Drive OAuth (drive.file scope) data in accordance with Google API User Data Policy.',
+      bodyHtml: `
+        <p><strong>Effective date:</strong> <time datetime="${LAST_MOD}">${LAST_MOD}</time></p>
+        <p>StudyOS (also published as <strong>Study Schedule</strong> at <a href="${SITE_URL}/">${SITE_URL}</a>) is a free, open-source (MIT License), local-first student productivity workspace built so you remain the sole owner of your academic data.</p>
+
+        <h2>1. Local-First Architecture</h2>
+        <ul>
+          <li><strong>No StudyOS Backend Servers:</strong> We do not operate proprietary application databases, sell user accounts, display third-party advertising, or harvest behavioral profiles.</li>
+          <li><strong>Local Storage &amp; Browser Cache:</strong> By default, your timetable, subjects, tasks, focus sessions, and study notes live directly on your device using IndexedDB and an optional local JSON file connected via the File System Access API.</li>
+        </ul>
+
+        <h2>2. Google User Data &amp; Google Drive Integration</h2>
+        <p>When you choose to click <strong>Continue with Google</strong> or connect Google Drive inside StudyOS, authentication occurs directly between your browser and Google via Google Identity Services OAuth 2.0 using only the minimal scope <code>https://www.googleapis.com/auth/drive.file</code>.</p>
+        <ul>
+          <li><strong>What Data We Access:</strong> We request only basic profile identity needed for personalization (your display name, email address, and Google profile avatar URL) and permission restricted strictly to files and the <code>StudyOS Materials</code> folder created by StudyOS inside your own Google Drive. We cannot read, modify, or delete any other files in your Google Drive.</li>
+          <li><strong>How We Use Google Data:</strong> Your name and avatar auto-fill your StudyOS workspace profile. Your workspace JSON backup (<code>productivity-data.json</code>) and the study materials (PDFs, slides, notes) you explicitly upload are saved directly to your private <code>StudyOS Materials</code> Drive folder so you can access them across your own devices.</li>
+          <li><strong>Token Handling:</strong> OAuth access tokens remain ephemerally in your browser&rsquo;s <code>sessionStorage</code> for your active session and are never transmitted to any developer-controlled server.</li>
+          <li><strong>Zero Third-Party Sharing &amp; Zero AI Training:</strong> We never sell, rent, transfer, or share Google user data with third parties, data brokers, or advertisers, and we never use Google user data to train machine learning or AI models.</li>
+          <li><strong>Revoking Access &amp; Deleting Data:</strong> You may disconnect Google Drive inside StudyOS (<em>Materials</em> or <em>Settings</em>) at any time, delete files directly inside your Google Drive <code>StudyOS Materials</code> folder, or revoke app access permanently from your <a href="https://myaccount.google.com/permissions" target="_blank" rel="noreferrer">Google Account Permissions</a> page.</li>
+        </ul>
+
+        <h2>3. Google API Services User Data Policy (Limited Use)</h2>
+        <p>StudyOS&rsquo;s use and transfer to any other app of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noreferrer">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
+
+        <h2>4. Optional GitHub Gist Sync</h2>
+        <p>If you choose to link a GitHub Personal Access Token for GitHub Gist sync, the token stays in your browser&rsquo;s <code>localStorage</code> and communicates solely with the official GitHub API (<code>api.github.com</code>) to synchronize your private Gist.</p>
+
+        <h2>5. Policy Updates &amp; Contact</h2>
+        <p>We may update this Privacy Policy as StudyOS evolves, updating the effective date above. For privacy questions or source verification, visit the open-source repository at <a href="https://github.com/CypherNinjaa/study_schedule" target="_blank" rel="noreferrer">github.com/CypherNinjaa/study_schedule</a>.</p>
+      `,
+    },
+    {
+      slug: 'terms',
+      eyebrow: 'Terms of Service',
+      headline: 'Terms of Service — StudyOS',
+      title: 'Terms of Service — StudyOS (Study Schedule)',
+      description:
+        'Terms governing use of StudyOS (Study Schedule), open-source MIT licensing, user-owned local/cloud storage, and third-party Google Drive and GitHub integrations.',
+      bodyHtml: `
+        <p><strong>Effective date:</strong> <time datetime="${LAST_MOD}">${LAST_MOD}</time></p>
+        <p>Welcome to <strong>StudyOS (Study Schedule)</strong>. By accessing or using StudyOS at <a href="${SITE_URL}/">${SITE_URL}</a>, you agree to these Terms of Service.</p>
+
+        <h2>1. Open-Source License &amp; Free Access</h2>
+        <p>StudyOS is free, open-source software distributed under the permissive <strong>MIT License</strong>. You may use it personally for academic planning, time tracking, syllabus organization, and study management at zero cost.</p>
+
+        <h2>2. Your Data &amp; Backups</h2>
+        <ul>
+          <li>You retain 100% ownership and responsibility for all schedules, notes, JSON backups, and study materials you store locally or in your personal cloud accounts.</li>
+          <li>Because StudyOS is local-first without central servers, clearing browser storage without linking Google Drive, GitHub Gist, or a local JSON file will permanently remove browser-stored data. We recommend maintaining regular backups.</li>
+        </ul>
+
+        <h2>3. Optional Third-Party Cloud Integrations</h2>
+        <p>When you voluntarily connect Google Drive or GitHub Gist, your interaction with those cloud services is also governed by Google&rsquo;s and GitHub&rsquo;s respective terms of service and storage quotas. You may disconnect either integration at any time.</p>
+
+        <h2>4. Acceptable Use</h2>
+        <p>You agree not to misuse the application or connected APIs to distribute unlawful content, bypass API rate limits abusively, or misrepresent StudyOS&rsquo;s branding in unauthorized commercial distributions.</p>
+
+        <h2>5. Disclaimer of Warranties &amp; Limitation of Liability</h2>
+        <p>Consistent with the MIT License, StudyOS is provided <strong>&ldquo;AS IS&rdquo;, without warranty of any kind</strong>, express or implied, including merchantability, fitness for a particular purpose, or uninterrupted availability. In no event shall the authors or contributors be liable for any claim, data loss, missed deadlines, or damages arising from use of the software.</p>
+
+        <h2>6. Changes &amp; Contact</h2>
+        <p>We may revise these Terms periodically by updating the effective date on this page. Source code and issue tracking are maintained at <a href="https://github.com/CypherNinjaa/study_schedule" target="_blank" rel="noreferrer">github.com/CypherNinjaa/study_schedule</a>.</p>
+      `,
+    },
+  ];
+
+  for (const page of LEGAL_PAGES) {
+    const canonicalPath = `/${page.slug}/`;
+    sitemapUrls.push(`${SITE_URL}${canonicalPath}`);
+
+    const jsonLd = {
+      '@context': 'https://schema.org',
+      '@graph': [
+        {
+          '@type': 'WebPage',
+          name: page.title,
+          description: page.description,
+          url: `${SITE_URL}${canonicalPath}`,
+          dateModified: LAST_MOD,
+          inLanguage: 'en',
+        },
+        breadcrumbSchema([
+          { name: 'Home', path: '/' },
+          { name: page.eyebrow, path: canonicalPath },
+        ]),
+      ],
+    };
+
+    const html = renderShell({
+      title: page.title,
+      description: page.description,
+      canonicalPath,
+      ogType: 'website',
+      activeNav: page.slug,
+      jsonLd,
+      googleSnippet,
+      bodyHtml: `
+        <main>
+          <header class="hero">
+            <div class="wrap-narrow">
+              <nav aria-label="Breadcrumb" class="crumb">
+                <a href="/?landing=1">Home</a>
+                <span aria-hidden="true">/</span>
+                <span>${escapeHtml(page.eyebrow)}</span>
+              </nav>
+              <div style="margin-top:22px;">
+                <div class="eyebrow">Legal · StudyOS</div>
+                <h1>${escapeHtml(page.headline)}</h1>
+                <p class="lead">${escapeHtml(page.description)}</p>
+              </div>
+            </div>
+          </header>
+
+          <section class="prose">
+            <div class="wrap-narrow">
+              ${page.bodyHtml}
+            </div>
+          </section>
+        </main>
+      `,
+    });
+
+    writeFileEnsureDir(path.join(distDir, page.slug, 'index.html'), html);
   }
 
   // 7. Add verified public offline documentation pages into sitemap.xml
