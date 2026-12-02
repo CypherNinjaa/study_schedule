@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import {
   Check,
   Cloud,
-  Copy,
   Download,
   Edit2,
   ExternalLink,
@@ -399,13 +398,6 @@ export function Materials() {
     [toast],
   );
 
-  const handleCopy = (m: StudyMaterial) => {
-    const text = m.url || m.filePath || m.fileName || m.title;
-    if (!text) return;
-    navigator.clipboard.writeText(text);
-    toast({ kind: 'success', title: 'Copied to clipboard' });
-  };
-
   const handleDelete = (m: StudyMaterial) => {
     confirmAction({
       title: 'Remove material?',
@@ -638,7 +630,6 @@ export function Materials() {
                   selected={selectedMaterialId === mat.id}
                   onSelect={() => setSelectedMaterialId(mat.id)}
                   onOpen={() => void handleOpenMaterial(mat)}
-                  onCopy={() => handleCopy(mat)}
                   onEdit={() => setEditing(mat)}
                   onDelete={() => handleDelete(mat)}
                 />
@@ -653,7 +644,6 @@ export function Materials() {
                   selected={selectedMaterialId === mat.id}
                   onSelect={() => setSelectedMaterialId(mat.id)}
                   onOpen={() => void handleOpenMaterial(mat)}
-                  onCopy={() => handleCopy(mat)}
                   onEdit={() => setEditing(mat)}
                   onDelete={() => handleDelete(mat)}
                 />
@@ -693,7 +683,6 @@ function MaterialGridCard({
   selected,
   onSelect,
   onOpen,
-  onCopy,
   onEdit,
   onDelete,
 }: {
@@ -701,7 +690,6 @@ function MaterialGridCard({
   selected: boolean;
   onSelect: () => void;
   onOpen: () => void;
-  onCopy: () => void;
   onEdit: () => void;
   onDelete: () => void;
 }) {
@@ -736,14 +724,6 @@ function MaterialGridCard({
           </div>
 
           <div className="flex items-center gap-1">
-            <button
-              type="button"
-              className="btn-ghost btn-xs h-7 w-7 p-0 text-muted hover:text-ink"
-              onClick={onCopy}
-              title="Copy location / link"
-            >
-              <Copy size={13} />
-            </button>
             <button
               type="button"
               className="btn-ghost btn-xs h-7 w-7 p-0 text-muted hover:text-ink"
@@ -843,7 +823,6 @@ function MaterialListRow({
   selected,
   onSelect,
   onOpen,
-  onCopy,
   onEdit,
   onDelete,
 }: {
@@ -851,7 +830,6 @@ function MaterialListRow({
   selected: boolean;
   onSelect: () => void;
   onOpen: () => void;
-  onCopy: () => void;
   onEdit: () => void;
   onDelete: () => void;
 }) {
@@ -921,14 +899,6 @@ function MaterialListRow({
         >
           {isFolder ? <FolderOpen size={12} /> : <ExternalLink size={12} />}
           {isFolder ? 'Browse' : 'Open'}
-        </button>
-        <button
-          type="button"
-          className="btn-ghost btn-xs h-7 w-7 p-0 text-muted"
-          onClick={onCopy}
-          title="Copy"
-        >
-          <Copy size={13} />
         </button>
         <button
           type="button"
