@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Check,
   Cloud,
@@ -18,6 +18,7 @@ import {
   LogOut,
   Music,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -57,16 +58,27 @@ import {
 import {
   connectGoogleDrive,
   disconnectGoogleDrive,
-  getDriveSession,
+  getDriveServerSnapshot,
+  getDriveStateSnapshot,
   isGoogleDriveConfigured,
   openDriveFile,
-  saveWorkspaceToDrive,
+  subscribeDriveState,
+  syncWorkspaceWithDrive,
   trashDriveFile,
   uploadFileToDrive,
   uploadFolderToDrive,
   type DriveFolderEntry,
-  type DriveSession,
 } from '@/services/googleDrive';
+
+function triggerImmediateDriveSync(): void {
+  if (!getDriveStateSnapshot().session) return;
+  void syncWorkspaceWithDrive({
+    getData: () => useDataStore.getState().data,
+    applyRemote: (remote) => useDataStore.getState().applyDriveWorkspace(remote),
+    mode: 'auto',
+    silent: true,
+  });
+}
 
 const TYPE_CONFIG: Record<MaterialType, { label: string; icon: typeof FileText; color: string }> = {
   pdf: { label: 'PDF Document', icon: FileText, color: '#ef4444' },
@@ -100,24 +112,74 @@ export function Materials() {
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [selectedMaterialId, setSelectedMaterialId] = useState<string | null>(null);
   const [openWithTarget, setOpenWithTarget] = useState<OpenWithTarget | null>(null);
-  const [driveSession, setDriveSession] = useState<DriveSession | null>(() => getDriveSession());
   const [driveConnecting, setDriveConnecting] = useState(false);
+
+  const driveState = useSyncExternalStore(
+    subscribeDriveState,
+    getDriveStateSnapshot,
+    getDriveServerSnapshot,
+  );
+  const driveSession = driveState.session;
+  const driveSyncing = driveState.syncStatus === 'syncing';
+
+  const syncMaterialsWithDrive = useCallback(
+    async (opts?: { silent?: boolean; forceReconcile?: boolean }) => {
+      const res = await syncWorkspaceWithDrive({
+        getData: () => useDataStore.getState().data,
+        applyRemote: (remote) => useDataStore.getState().applyDriveWorkspace(remote),
+        mode: 'auto',
+        silent: opts?.silent,
+        forceReconcileMaterials: opts?.forceReconcile ?? true,
+      });
+      if (!opts?.silent) {
+        if (!res.ok) {
+          toast({
+            kind: 'error',
+            title: 'Google Drive sync failed',
+            message: res.error || 'Could not sync materials.',
+          });
+        } else {
+          const totalCount =
+            res.totalMaterials ?? useDataStore.getState().data?.studyMaterials.length ?? 0;
+          toast({
+            kind: 'success',
+            title: 'Google Drive synced',
+            message:
+              (res.addedMaterials ?? 0) > 0
+                ? `Found ${res.addedMaterials} Drive material(s). Total ${totalCount} items.`
+                : `${totalCount} study material(s) up to date across devices.`,
+          });
+        }
+      }
+      return res;
+    },
+    [toast],
+  );
+
+  useEffect(() => {
+    if (!driveSession?.accessToken) return;
+    void syncMaterialsWithDrive({ silent: true, forceReconcile: true });
+  }, [driveSession?.accessToken, syncMaterialsWithDrive]);
 
   const handleToggleDrive = async () => {
     if (driveSession) {
       disconnectGoogleDrive();
-      setDriveSession(null);
       toast({ kind: 'info', title: 'Google Drive disconnected' });
       return;
     }
     setDriveConnecting(true);
     try {
       const session = await connectGoogleDrive({ prompt: 'select_account' });
-      setDriveSession(session);
+      const syncRes = await syncMaterialsWithDrive({ silent: true, forceReconcile: true });
+      const totalCount =
+        syncRes.totalMaterials ?? useDataStore.getState().data?.studyMaterials.length ?? 0;
       toast({
         kind: 'success',
         title: 'Google Drive connected',
-        message: session.email || 'Ready to upload & access materials across devices.',
+        message:
+          syncRes.ok && totalCount > 0
+            ? `${session.email || 'Google Account'} · ${totalCount} material(s) synced.`
+            : session.email || 'Ready to upload & access materials across devices.',
       });
     } catch (err) {
       toast({
@@ -318,6 +380,7 @@ export function Materials() {
         fileSize: entry.size,
         mimeType: entry.mimeType,
       });
+      triggerImmediateDriveSync();
       toast({
         kind: 'success',
         title: 'Pinned to Materials',
@@ -351,10 +414,7 @@ export function Materials() {
           setActiveFolderId(null);
         }
         deleteMaterial(m.id);
-        const latest = useDataStore.getState().data;
-        if (latest && getDriveSession()) {
-          void saveWorkspaceToDrive(latest);
-        }
+        triggerImmediateDriveSync();
       },
     });
   };
@@ -371,31 +431,45 @@ export function Materials() {
         action={
           <div className="flex flex-wrap items-center gap-2">
             {isGoogleDriveConfigured() && (
-              <button
-                type="button"
-                disabled={driveConnecting}
-                onClick={() => void handleToggleDrive()}
-                className={cn(
-                  'btn-outline btn-sm gap-1.5',
-                  driveSession && 'border-sky-500/40 bg-sky-500/10 text-sky-400',
+              <>
+                {driveSession && (
+                  <button
+                    type="button"
+                    disabled={driveSyncing}
+                    onClick={() => void syncMaterialsWithDrive({ silent: false, forceReconcile: true })}
+                    className="btn-outline btn-sm gap-1.5"
+                    title="Sync & check Google Drive folder for files uploaded from other devices"
+                  >
+                    <RefreshCw size={13} className={cn(driveSyncing && 'animate-spin')} />
+                    <span className="hidden sm:inline">{driveSyncing ? 'Syncing…' : 'Sync Drive'}</span>
+                  </button>
                 )}
-                title={
-                  driveSession
-                    ? `Signed in as ${driveSession.email || 'Google Drive'} — click to disconnect`
-                    : 'Connect Google Drive to sync materials across devices'
-                }
-              >
-                {driveConnecting ? (
-                  <Loader2 size={14} className="animate-spin" />
-                ) : driveSession ? (
-                  <LogOut size={13} />
-                ) : (
-                  <GoogleMark size={14} />
-                )}
-                {driveSession
-                  ? `Drive: ${driveSession.email?.split('@')[0] || 'Connected'}`
-                  : 'Connect Google Drive'}
-              </button>
+                <button
+                  type="button"
+                  disabled={driveConnecting}
+                  onClick={() => void handleToggleDrive()}
+                  className={cn(
+                    'btn-outline btn-sm gap-1.5',
+                    driveSession && 'border-sky-500/40 bg-sky-500/10 text-sky-400',
+                  )}
+                  title={
+                    driveSession
+                      ? `Signed in as ${driveSession.email || 'Google Drive'} — click to disconnect`
+                      : 'Connect Google Drive to sync materials across devices'
+                  }
+                >
+                  {driveConnecting ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : driveSession ? (
+                    <LogOut size={13} />
+                  ) : (
+                    <GoogleMark size={14} />
+                  )}
+                  {driveSession
+                    ? `Drive: ${driveSession.email?.split('@')[0] || 'Connected'}`
+                    : 'Connect Google Drive'}
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -583,7 +657,6 @@ export function Materials() {
       {(creating || editing) && (
         <MaterialDialog
           material={editing}
-          onDriveConnected={(session) => setDriveSession(session)}
           onClose={() => {
             setCreating(false);
             setEditing(null);
@@ -883,11 +956,9 @@ function inferInitialMode(material: StudyMaterial | null): ResourceInputMode {
 
 function MaterialDialog({
   material,
-  onDriveConnected,
   onClose,
 }: {
   material: StudyMaterial | null;
-  onDriveConnected?: (session: DriveSession | null) => void;
   onClose: () => void;
 }) {
   const data = useData();
@@ -927,7 +998,6 @@ function MaterialDialog({
       const uploaded = await uploadFileToDrive(file, {
         onProgress: (pct) => setDriveProgress(pct),
       });
-      onDriveConnected?.(getDriveSession());
       const cls = classifyFileExtension(uploaded.name);
       setDriveFileId(uploaded.id);
       setDriveWebViewLink(uploaded.webViewLink);
@@ -965,7 +1035,6 @@ function MaterialDialog({
           setDriveUploadLabel(`Uploading ${current}/${total}: ${currentFile}`);
         },
       });
-      onDriveConnected?.(getDriveSession());
       setDriveFileId(uploaded.id);
       setDriveWebViewLink(uploaded.webViewLink);
       setMimeType('application/vnd.google-apps.folder');
@@ -1079,6 +1148,7 @@ function MaterialDialog({
       addMaterial(payload);
       toast({ kind: 'success', title: 'Material added to library' });
     }
+    triggerImmediateDriveSync();
     onClose();
   };
 
@@ -1240,7 +1310,9 @@ function MaterialDialog({
               <div className="flex items-center justify-between gap-2 rounded border border-ok/30 bg-ok/10 px-2.5 py-1.5 text-xs">
                 <div className="flex items-center gap-2 min-w-0">
                   <Check size={14} className="text-ok shrink-0" />
-                  <span className="truncate font-mono text-ink">{fileName}</span>
+                  <span className="truncate font-mono text-ink">
+                    {fileName} · Click &ldquo;{material ? 'Save changes' : 'Add material'}&rdquo; below
+                  </span>
                 </div>
                 {fileSize && (
                   <span className="shrink-0 text-[11px] text-muted tabular">

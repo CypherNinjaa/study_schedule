@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AlertTriangle,
   Camera,
@@ -31,11 +31,12 @@ import { GoogleMark } from '@/components/ui/GoogleMark';
 import {
   connectGoogleDrive,
   disconnectGoogleDrive,
-  getDriveSession,
+  getDriveServerSnapshot,
+  getDriveStateSnapshot,
   isGoogleDriveConfigured,
-  loadWorkspaceFromDrive,
   saveWorkspaceToDrive,
-  type DriveSession,
+  subscribeDriveState,
+  syncWorkspaceWithDrive,
 } from '@/services/googleDrive';
 import { confirmAction } from '@/utils/confirm';
 import { toggleThemeWithTransition } from '@/utils/themeTransition';
@@ -230,10 +231,14 @@ function CollapsibleSectionCard({
 }
 
 function GoogleDriveSyncCard() {
-  const data = useDataStore((st) => st.data);
   const applyDriveWorkspace = useDataStore((st) => st.applyDriveWorkspace);
   const toast = useFeedbackStore((st) => st.toast);
-  const [session, setSession] = useState<DriveSession | null>(() => getDriveSession());
+  const driveState = useSyncExternalStore(
+    subscribeDriveState,
+    getDriveStateSnapshot,
+    getDriveServerSnapshot,
+  );
+  const session = driveState.session;
   const [busy, setBusy] = useState<'connect' | 'backup' | 'restore' | null>(null);
 
   if (!isGoogleDriveConfigured()) return null;
@@ -242,11 +247,21 @@ function GoogleDriveSyncCard() {
     setBusy('connect');
     try {
       const next = await connectGoogleDrive({ prompt: 'select_account' });
-      setSession(next);
+      const syncRes = await syncWorkspaceWithDrive({
+        getData: () => useDataStore.getState().data,
+        applyRemote: applyDriveWorkspace,
+        mode: 'auto',
+        forceReconcileMaterials: true,
+      });
+      const totalMats =
+        syncRes.totalMaterials ?? useDataStore.getState().data?.studyMaterials.length ?? 0;
       toast({
         kind: 'success',
-        title: `Connected Google Drive`,
-        message: next.email || next.displayName || 'Workspace JSON and materials sync enabled.',
+        title: 'Connected Google Drive',
+        message:
+          syncRes.ok && (syncRes.action === 'pulled' || syncRes.action === 'merged')
+            ? `${next.email || next.displayName || 'Account'} · Synced workspace & ${totalMats} study material(s).`
+            : next.email || next.displayName || 'Workspace JSON and materials sync enabled.',
       });
     } catch (err) {
       toast({
@@ -260,12 +275,12 @@ function GoogleDriveSyncCard() {
   };
 
   const handleBackupNow = async () => {
+    const data = useDataStore.getState().data;
     if (!data) return;
     setBusy('backup');
     try {
       const res = await saveWorkspaceToDrive(data);
       if (res.ok) {
-        setSession(getDriveSession());
         toast({
           kind: 'success',
           title: 'Backed up to Google Drive',
@@ -282,12 +297,23 @@ function GoogleDriveSyncCard() {
   const handleRestore = async () => {
     setBusy('restore');
     try {
-      const res = await loadWorkspaceFromDrive(session ?? undefined);
+      const res = await syncWorkspaceWithDrive({
+        getData: () => useDataStore.getState().data,
+        applyRemote: applyDriveWorkspace,
+        mode: 'pull',
+        forceReconcileMaterials: true,
+      });
       if (!res.ok) {
-        toast({ kind: 'error', title: 'Drive restore failed', message: res.error });
+        toast({
+          kind: 'error',
+          title: 'Drive restore failed',
+          message: res.error || 'Unable to restore from Google Drive.',
+        });
         return;
       }
-      if (!res.data) {
+      const totalMats =
+        res.totalMaterials ?? useDataStore.getState().data?.studyMaterials.length ?? 0;
+      if (res.action === 'noop' && (res.addedMaterials ?? 0) === 0 && totalMats === 0) {
         toast({
           kind: 'info',
           title: 'No backup found yet',
@@ -295,11 +321,10 @@ function GoogleDriveSyncCard() {
         });
         return;
       }
-      await applyDriveWorkspace(res.data);
       toast({
         kind: 'success',
         title: 'Restored from Google Drive',
-        message: 'Loaded your cloud workspace & materials.',
+        message: `Loaded workspace & ${totalMats} study material(s) from Google Drive.`,
       });
     } finally {
       setBusy(null);
@@ -308,7 +333,6 @@ function GoogleDriveSyncCard() {
 
   const handleDisconnect = () => {
     disconnectGoogleDrive();
-    setSession(null);
     toast({ kind: 'info', title: 'Google Drive disconnected' });
   };
 

@@ -208,8 +208,15 @@ export const useDataStore = create<DataState>((set, get) => {
           if (res.status === 'saved') {
             set({ saveState: 'saved', lastSavedAt: new Date().toISOString(), saveError: null });
             useSyncStore.getState().scheduleAutoPush();
-            scheduleDriveWorkspaceSync(() => get().data);
-          } else if (res.status === 'denied' || res.status === 'no-file') {
+            scheduleDriveWorkspaceSync(
+              () => get().data,
+              (remote) => get().applyDriveWorkspace(remote),
+            );
+            return;
+          }
+          // Even when the local file handle is disconnected/denied, keep local mirror and cloud sync running.
+          await fs.saveLocalMirror(data);
+          if (res.status === 'denied' || res.status === 'no-file') {
             set({ saveState: 'disconnected', saveError: res.message ?? null });
           } else {
             set({ saveState: 'error', saveError: res.message ?? 'Could not write the data file.' });
@@ -220,13 +227,21 @@ export const useDataStore = create<DataState>((set, get) => {
               duration: 8000,
             });
           }
+          useSyncStore.getState().scheduleAutoPush();
+          scheduleDriveWorkspaceSync(
+            () => get().data,
+            (remote) => get().applyDriveWorkspace(remote),
+          );
           return;
         }
 
         await fs.saveLocalMirror(data);
         set({ saveState: 'saved', lastSavedAt: new Date().toISOString(), saveError: null });
         useSyncStore.getState().scheduleAutoPush();
-        scheduleDriveWorkspaceSync(() => get().data);
+        scheduleDriveWorkspaceSync(
+          () => get().data,
+          (remote) => get().applyDriveWorkspace(remote),
+        );
       });
 
       return savingChain;

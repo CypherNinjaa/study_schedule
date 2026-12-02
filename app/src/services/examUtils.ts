@@ -1,4 +1,12 @@
-import type { Exam, ExamSubjectEntry, ExamSyllabusItem, HHMM, ISODate } from '@/types';
+import type {
+  Exam,
+  ExamSubjectEntry,
+  ExamSyllabusItem,
+  HHMM,
+  ISODate,
+  Subject,
+  Topic,
+} from '@/types';
 import { hhmmToMinutes, MINUTES_PER_DAY, minutesToHHMM } from '@/utils/date';
 import { pct } from '@/utils/misc';
 import { daysUntil } from '@/utils/time';
@@ -275,4 +283,112 @@ export function normalizeExamPayload(input: {
     entries: sortedEntries,
     notes: input.notes.trim(),
   };
+}
+
+export interface ExamSyllabusModuleGroup {
+  name: string;
+  isFallback: boolean;
+  items: ExamSyllabusItem[];
+  checkedCount: number;
+  totalCount: number;
+  allChecked: boolean;
+  someChecked: boolean;
+}
+
+/**
+ * Group an exam entry's syllabus items by their linked subject topic's module,
+ * preserving encounter order and placing untagged/custom items under "General Topics".
+ */
+export function groupExamSyllabusByModule(
+  syllabus: readonly ExamSyllabusItem[],
+  syllabusChecked: readonly string[],
+  subject: Subject | null,
+): ExamSyllabusModuleGroup[] {
+  const byId = new Map<string, Topic>();
+  const byTitle = new Map<string, Topic>();
+
+  for (const topic of subject?.topics ?? []) {
+    byId.set(topic.id, topic);
+    const titleKey = topic.title.trim().toLowerCase();
+    if (titleKey && !byTitle.has(titleKey)) {
+      byTitle.set(titleKey, topic);
+    }
+  }
+
+  const checkedSet = new Set(syllabusChecked);
+  const namedGroups = new Map<string, ExamSyllabusItem[]>();
+  const fallbackItems: ExamSyllabusItem[] = [];
+
+  for (const item of syllabus) {
+    const topicInfo =
+      (item.topicId ? byId.get(item.topicId) : undefined) ??
+      byTitle.get(item.text.trim().toLowerCase());
+    const rawModule = topicInfo?.module?.trim() ?? '';
+
+    if (rawModule) {
+      const existing = namedGroups.get(rawModule);
+      if (existing) existing.push(item);
+      else namedGroups.set(rawModule, [item]);
+    } else {
+      fallbackItems.push(item);
+    }
+  }
+
+  const buildGroup = (
+    name: string,
+    items: ExamSyllabusItem[],
+    isFallback: boolean,
+  ): ExamSyllabusModuleGroup => {
+    let checkedCount = 0;
+    for (const item of items) {
+      if (checkedSet.has(item.id)) checkedCount += 1;
+    }
+    const totalCount = items.length;
+    return {
+      name,
+      isFallback,
+      items,
+      checkedCount,
+      totalCount,
+      allChecked: totalCount > 0 && checkedCount === totalCount,
+      someChecked: checkedCount > 0 && checkedCount < totalCount,
+    };
+  };
+
+  const groups: ExamSyllabusModuleGroup[] = [];
+  for (const [name, items] of namedGroups.entries()) {
+    groups.push(buildGroup(name, items, false));
+  }
+  if (fallbackItems.length > 0) {
+    groups.push(buildGroup('General Topics', fallbackItems, true));
+  }
+  return groups;
+}
+
+/**
+ * Return an updated checked-ID list after checking or unchecking a batch of syllabus item IDs.
+ */
+export function applySyllabusItemsChecked(
+  syllabus: readonly ExamSyllabusItem[],
+  syllabusChecked: readonly string[],
+  itemIds: readonly string[],
+  checked: boolean,
+): string[] {
+  if (itemIds.length === 0) return [...syllabusChecked];
+
+  if (!checked) {
+    const removeSet = new Set(itemIds);
+    return syllabusChecked.filter((id) => !removeSet.has(id));
+  }
+
+  const validIds = new Set(syllabus.map((item) => item.id));
+  const next = [...syllabusChecked];
+  const seen = new Set(next);
+  for (const id of itemIds) {
+    if (validIds.has(id) && !seen.has(id)) {
+      seen.add(id);
+      next.push(id);
+    }
+  }
+  return next;
 }

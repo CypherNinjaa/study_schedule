@@ -18,10 +18,16 @@ import {
   addExamSyllabusItem,
   deleteExam,
   removeExamSyllabusItem,
+  setExamSyllabusItemsChecked,
   toggleExamSyllabusItem,
 } from '@/store/actions';
 import { useData } from '@/hooks/useMetrics';
-import { getExamDateInfo, getExamEntries, getExamProgress } from '@/services/examUtils';
+import {
+  getExamDateInfo,
+  getExamEntries,
+  getExamProgress,
+  groupExamSyllabusByModule,
+} from '@/services/examUtils';
 import { ExamDialog } from '@/components/exams/ExamDialog';
 import { Card, PageHeader, ProgressBar, StatCard } from '@/components/ui/Primitives';
 import { confirmAction } from '@/utils/confirm';
@@ -546,6 +552,33 @@ function ExamCard({
   );
 }
 
+function IndeterminateCheckbox({
+  checked,
+  indeterminate,
+  onChange,
+  ariaLabel,
+  className,
+}: {
+  checked: boolean;
+  indeterminate: boolean;
+  onChange: () => void;
+  ariaLabel?: string;
+  className?: string;
+}) {
+  return (
+    <input
+      type="checkbox"
+      checked={checked}
+      ref={(el) => {
+        if (el) el.indeterminate = indeterminate;
+      }}
+      onChange={onChange}
+      aria-label={ariaLabel}
+      className={className}
+    />
+  );
+}
+
 function SubjectChecklistPanel({
   examId,
   entry,
@@ -556,6 +589,31 @@ function SubjectChecklistPanel({
   subject: Subject | null;
 }) {
   const [newSyllabusText, setNewSyllabusText] = useState('');
+  const [collapsedModules, setCollapsedModules] = useState<Set<string>>(() => new Set());
+
+  const moduleGroups = useMemo(
+    () => groupExamSyllabusByModule(entry.syllabus, entry.syllabusChecked, subject),
+    [entry.syllabus, entry.syllabusChecked, subject],
+  );
+  const checkedSet = useMemo(() => new Set(entry.syllabusChecked), [entry.syllabusChecked]);
+
+  const allCollapsed =
+    moduleGroups.length > 0 && moduleGroups.every((group) => collapsedModules.has(group.name));
+
+  const toggleCollapseModule = (moduleName: string) => {
+    setCollapsedModules((prev) => {
+      const next = new Set(prev);
+      if (next.has(moduleName)) next.delete(moduleName);
+      else next.add(moduleName);
+      return next;
+    });
+  };
+
+  const toggleAllCollapsed = () => {
+    setCollapsedModules(
+      allCollapsed ? new Set() : new Set(moduleGroups.map((group) => group.name)),
+    );
+  };
 
   const handleAddSyllabus = (e: React.FormEvent) => {
     e.preventDefault();
@@ -565,47 +623,135 @@ function SubjectChecklistPanel({
   };
 
   return (
-    <div className="mt-3 space-y-2 rounded-lg border border-line bg-surface/60 p-3 text-xs animate-fade-in">
-      <div className="space-y-1.5">
+    <div className="mt-3 space-y-2.5 rounded-lg border border-line bg-surface/60 p-3 text-xs animate-fade-in">
+      {moduleGroups.length > 1 && (
+        <div className="flex items-center justify-between gap-2 pb-0.5 text-[11px] text-muted">
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <Layers size={12} className="text-accent" />
+            {moduleGroups.length} modules
+          </span>
+          <button
+            type="button"
+            className="btn-ghost btn-xs px-2 py-0.5 text-[11px] text-muted hover:text-ink"
+            onClick={toggleAllCollapsed}
+          >
+            {allCollapsed ? 'Expand all' : 'Collapse all'}
+          </button>
+        </div>
+      )}
+
+      <div className="space-y-2">
         {entry.syllabus.length === 0 ? (
           <p className="text-[11px] italic text-muted">No syllabus topics added yet.</p>
         ) : (
-          entry.syllabus.map((item) => {
-            const isChecked = entry.syllabusChecked.includes(item.id);
-            const topicInfo = subject?.topics.find(
-              (t) => t.id === item.topicId || t.title.toLowerCase() === item.text.toLowerCase(),
-            );
+          moduleGroups.map((group) => {
+            const isCollapsed = collapsedModules.has(group.name);
+            const moduleItemIds = group.items.map((item) => item.id);
+
             return (
               <div
-                key={item.id}
-                className="group flex items-center justify-between gap-2 rounded p-1 hover:bg-elevated/40"
+                key={group.name}
+                className={cn(
+                  'overflow-hidden rounded-lg border transition-colors',
+                  group.allChecked
+                    ? 'border-ok/35 bg-ok/[0.04]'
+                    : 'border-line/70 bg-elevated/20',
+                )}
               >
-                <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={isChecked}
-                    onChange={() => toggleExamSyllabusItem(examId, item.id, entry.id)}
-                    className="rounded border-line text-accent focus:ring-accent"
-                  />
-                  <span className={cn('truncate text-ink', isChecked && 'text-muted line-through')}>
-                    {item.text}
-                  </span>
-                </label>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {topicInfo?.module && (
-                    <span className="max-w-[120px] truncate rounded border border-line/40 bg-elevated/70 px-1.5 py-0.5 text-[10px] text-muted/70">
-                      {topicInfo.module}
-                    </span>
+                <div
+                  className={cn(
+                    'flex items-center justify-between gap-2 px-2.5 py-2',
+                    !isCollapsed && 'border-b border-line/50',
+                    group.allChecked ? 'bg-ok/10' : 'bg-elevated/60',
                   )}
-                  <button
-                    type="button"
-                    className="p-0.5 text-muted opacity-0 hover:text-danger group-hover:opacity-100"
-                    onClick={() => removeExamSyllabusItem(examId, item.id, entry.id)}
-                    title="Remove item"
-                  >
-                    <Trash2 size={12} />
-                  </button>
+                >
+                  <label className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-2">
+                    <IndeterminateCheckbox
+                      checked={group.allChecked}
+                      indeterminate={group.someChecked}
+                      onChange={() =>
+                        setExamSyllabusItemsChecked(examId, moduleItemIds, !group.allChecked, entry.id)
+                      }
+                      ariaLabel={`Toggle all topics in ${group.name}`}
+                      className="h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-line text-accent accent-[rgb(var(--accent))] focus:ring-accent"
+                    />
+                    <span className="break-words text-xs font-semibold leading-snug text-ink" title={group.name}>
+                      {group.name}
+                    </span>
+                  </label>
+
+                  <div className="flex shrink-0 items-center gap-2">
+                    <div className="hidden h-1.5 w-12 overflow-hidden rounded-full bg-line sm:block">
+                      <div
+                        className={cn(
+                          'h-full rounded-full transition-[width] duration-300',
+                          group.allChecked ? 'bg-ok' : 'bg-accent',
+                        )}
+                        style={{ width: `${pct(group.checkedCount, group.totalCount)}%` }}
+                      />
+                    </div>
+                    <span
+                      className={cn(
+                        'rounded border px-1.5 py-0.5 text-[10px] font-medium tabular',
+                        group.allChecked
+                          ? 'border-ok/35 bg-ok/10 text-ok'
+                          : 'border-line/60 bg-surface text-muted',
+                      )}
+                    >
+                      {group.checkedCount}/{group.totalCount}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs h-6 w-6 p-0 text-muted hover:text-ink"
+                      onClick={() => toggleCollapseModule(group.name)}
+                      aria-expanded={!isCollapsed}
+                      aria-label={isCollapsed ? `Expand ${group.name}` : `Collapse ${group.name}`}
+                      title={isCollapsed ? 'Expand module' : 'Collapse module'}
+                    >
+                      {isCollapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                    </button>
+                  </div>
                 </div>
+
+                {!isCollapsed && (
+                  <div className="my-1.5 ml-4 space-y-0.5 border-l-2 border-line/60 pl-3 pr-2 animate-fade-in">
+                    {group.items.map((item) => {
+                      const isChecked = checkedSet.has(item.id);
+                      return (
+                        <div
+                          key={item.id}
+                          className="group flex items-center justify-between gap-2 rounded-md px-1.5 py-1 hover:bg-elevated/45"
+                        >
+                          <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleExamSyllabusItem(examId, item.id, entry.id)}
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-line text-accent accent-[rgb(var(--accent))] focus:ring-accent"
+                            />
+                            <span
+                              className={cn(
+                                'break-words leading-snug text-ink',
+                                isChecked && 'text-muted line-through',
+                              )}
+                            >
+                              {item.text}
+                            </span>
+                          </label>
+                          <button
+                            type="button"
+                            className="shrink-0 p-0.5 text-muted opacity-0 transition-opacity hover:text-danger focus:opacity-100 group-hover:opacity-100"
+                            onClick={() => removeExamSyllabusItem(examId, item.id, entry.id)}
+                            aria-label={`Remove ${item.text}`}
+                            title="Remove item"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             );
           })

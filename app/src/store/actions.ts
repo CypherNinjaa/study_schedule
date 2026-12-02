@@ -27,7 +27,7 @@ import { diffDaysISO, minutesToHHMM, startOfWeekISO, todayISO, toISODate } from 
 import { applyPenaltyXP, awardXP, revokeXP, studySessionXP, taskXP, XP_RULES } from '@/services/xp';
 import { ensureLog } from '@/services/rollup';
 import { applyStreakFreeze, removeStreakFreeze, type FreezeResult } from '@/services/streaks';
-import { flattenSyllabusFromEntries } from '@/services/examUtils';
+import { applySyllabusItemsChecked, flattenSyllabusFromEntries } from '@/services/examUtils';
 import { useDataStore, type MutateOpts } from './useDataStore';
 import { useFeedbackStore } from './useFeedbackStore';
 
@@ -988,6 +988,47 @@ export function toggleExamSyllabusItem(examId: string, itemId: string, entryId?:
   });
 }
 
+/**
+ * Atomically check or uncheck a batch of syllabus items (e.g. an entire module) for an exam entry.
+ */
+export function setExamSyllabusItemsChecked(
+  examId: string,
+  itemIds: string[],
+  checked: boolean,
+  entryId?: string,
+): void {
+  if (itemIds.length === 0) return;
+
+  mutate((d) => {
+    d.exams = d.exams || [];
+    const exam = d.exams.find((e) => e.id === examId);
+    if (!exam) return;
+
+    if (exam.entries && exam.entries.length > 0) {
+      const idSet = new Set(itemIds);
+      const target =
+        (entryId ? exam.entries.find((ent) => ent.id === entryId) : undefined) ??
+        exam.entries.find((ent) => ent.syllabus.some((s) => idSet.has(s.id)));
+      if (!target) return;
+      target.syllabusChecked = applySyllabusItemsChecked(
+        target.syllabus,
+        target.syllabusChecked,
+        itemIds,
+        checked,
+      );
+      syncExamSyllabusMirror(exam);
+      return;
+    }
+
+    exam.syllabusChecked = applySyllabusItemsChecked(
+      exam.syllabus,
+      exam.syllabusChecked,
+      itemIds,
+      checked,
+    );
+  });
+}
+
 export function addExamSyllabusItem(
   examId: string,
   text: string,
@@ -1070,8 +1111,16 @@ export function updateMaterial(id: string, patch: Partial<StudyMaterial>): void 
 export function deleteMaterial(id: string): void {
   mutate((d) => {
     d.studyMaterials = d.studyMaterials || [];
+    const target = d.studyMaterials.find((m) => m.id === id);
     d.studyMaterials = d.studyMaterials.filter((m) => m.id !== id);
-    const nextDeleted = { ...(d.deletedMaterialIds ?? {}), [id]: new Date().toISOString() };
+    const now = new Date().toISOString();
+    const nextDeleted: Record<string, string> = {
+      ...(d.deletedMaterialIds ?? {}),
+      [id]: now,
+    };
+    if (target?.driveFileId) {
+      nextDeleted[`drive:${target.driveFileId}`] = now;
+    }
     const entries = Object.entries(nextDeleted);
     // Keep the tombstone map bounded to the most recent 500 deletions.
     d.deletedMaterialIds =

@@ -1,4 +1,5 @@
-import type { AppData } from '@/types';
+import type { AppData, StudyMaterial } from '@/types';
+import { classifyFileExtension, stripFileExtension } from './materialUtils';
 import { parseJSON, serialize, validateAndMigrate } from './schema';
 import { mergeAppData } from './syncMerge';
 
@@ -133,7 +134,38 @@ export function getDriveServerSnapshot(): DriveSyncSnapshot {
   return SERVER_SNAPSHOT;
 }
 
+let driveSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let lastKnownRemoteModifiedTime: string | null = null;
+let localDirtySinceSync = false;
+
+export function resetDriveSyncState(): void {
+  lastKnownRemoteModifiedTime = null;
+  localDirtySinceSync = false;
+  if (driveSyncTimer) {
+    clearTimeout(driveSyncTimer);
+    driveSyncTimer = null;
+  }
+}
+
+export function markDriveLocalDirty(): void {
+  localDirtySinceSync = true;
+}
+
 function saveDriveSession(session: DriveSession | null): void {
+  const prevSession = currentSnapshot.session;
+  const accountChanged = Boolean(
+    prevSession &&
+      session &&
+      ((prevSession.email && session.email && prevSession.email !== session.email) ||
+        (!prevSession.email && prevSession.accessToken !== session.accessToken)),
+  );
+  if (!session || accountChanged) {
+    lastKnownRemoteModifiedTime = null;
+    if (!session) {
+      localDirtySinceSync = false;
+    }
+  }
+
   if (typeof window !== 'undefined' && typeof window.sessionStorage !== 'undefined') {
     try {
       if (!session) {
@@ -494,7 +526,26 @@ export async function openDriveFile(
 /* Workspace JSON Sync (productivity-data.json on Google Drive)     */
 /* ---------------------------------------------------------------- */
 
-let driveSyncTimer: ReturnType<typeof setTimeout> | null = null;
+export async function findAllStudyOSFolders(token: string): Promise<string[]> {
+  try {
+    const q = encodeURIComponent(
+      `name = '${STUDYOS_FOLDER_NAME}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+    );
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&orderBy=createdTime%20asc&pageSize=10`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    if (res.status === 401) {
+      saveDriveSession(null);
+      return [];
+    }
+    if (!res.ok) return [];
+    const payload = (await res.json()) as { files?: { id: string }[] };
+    return (payload.files ?? []).map((f) => f.id).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
 
 export async function findDriveDataFile(
   token: string,
@@ -507,14 +558,14 @@ export async function findDriveDataFile(
   }
 
   const queries = [
-    `name = '${DRIVE_DATA_FILENAME}' and '${folderId}' in parents and trashed = false`,
     `name = '${DRIVE_DATA_FILENAME}' and trashed = false`,
+    `name = '${DRIVE_DATA_FILENAME}' and '${folderId}' in parents and trashed = false`,
   ];
 
   for (const rawQ of queries) {
     const q = encodeURIComponent(rawQ);
     const res = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=3`,
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=5`,
       { headers: { Authorization: `Bearer ${token}` } },
     );
     if (res.status === 401) {
@@ -534,9 +585,104 @@ export async function findDriveDataFile(
   return null;
 }
 
+/**
+ * Discovers files and folders inside "StudyOS Materials" on Google Drive that are missing from
+ * `data.studyMaterials` (and not marked deleted in tombstones), returning an updated snapshot.
+ */
+export async function reconcileDriveFolderMaterials(
+  token: string,
+  data: AppData,
+  folderIdsOverride?: string[],
+): Promise<{ data: AppData; addedCount: number }> {
+  const folderIds =
+    folderIdsOverride && folderIdsOverride.length > 0
+      ? folderIdsOverride
+      : await findAllStudyOSFolders(token);
+  if (folderIds.length === 0) return { data, addedCount: 0 };
+
+  const existingDriveIds = new Set(
+    (data.studyMaterials ?? []).map((m) => m.driveFileId).filter((id): id is string => Boolean(id)),
+  );
+  const deletedMap = data.deletedMaterialIds ?? {};
+  const discovered: StudyMaterial[] = [];
+
+  for (const fid of folderIds) {
+    try {
+      const q = encodeURIComponent(`'${fid}' in parents and trashed = false`);
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,mimeType,size,createdTime,modifiedTime,webViewLink)&pageSize=200`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      if (!res.ok) continue;
+      const payload = (await res.json()) as {
+        files?: {
+          id: string;
+          name: string;
+          mimeType?: string;
+          size?: string | number;
+          createdTime?: string;
+          modifiedTime?: string;
+          webViewLink?: string;
+        }[];
+      };
+
+      for (const f of payload.files ?? []) {
+        if (!f.id || !f.name) continue;
+        if (f.name === DRIVE_DATA_FILENAME) continue;
+        if (existingDriveIds.has(f.id)) continue;
+
+        const synthId = `mat_drv_${f.id}`;
+        if (deletedMap[synthId] || deletedMap[`drive:${f.id}`]) continue;
+
+        const isFolder = f.mimeType === 'application/vnd.google-apps.folder';
+        const fallbackLink = isFolder
+          ? `https://drive.google.com/drive/folders/${f.id}`
+          : `https://drive.google.com/file/d/${f.id}/view`;
+
+        discovered.push({
+          id: synthId,
+          title: isFolder ? f.name : stripFileExtension(f.name) || f.name,
+          description: '',
+          type: isFolder ? 'folder' : classifyFileExtension(f.name).materialType,
+          subjectId: null,
+          topicId: null,
+          tags: [],
+          cloudProvider: 'gdrive',
+          driveFileId: f.id,
+          driveWebViewLink: f.webViewLink || fallbackLink,
+          fileName: f.name,
+          fileSize: !isFolder && f.size !== undefined ? Number(f.size) : undefined,
+          mimeType: f.mimeType,
+          createdAt: f.createdTime || f.modifiedTime || new Date().toISOString(),
+          lastOpenedAt: null,
+        });
+        existingDriveIds.add(f.id);
+      }
+    } catch {
+      /* ignore individual folder listing errors so workspace restore still succeeds */
+    }
+  }
+
+  if (discovered.length === 0) {
+    return { data, addedCount: 0 };
+  }
+
+  return {
+    data: {
+      ...data,
+      studyMaterials: [...(data.studyMaterials ?? []), ...discovered],
+      lastUpdated: new Date().toISOString(),
+    },
+    addedCount: discovered.length,
+  };
+}
+
 export async function loadWorkspaceFromDrive(
   sessionOverride?: DriveSession,
-): Promise<{ ok: true; data: AppData | null; fileId: string | null } | { ok: false; error: string }> {
+): Promise<
+  | { ok: true; data: AppData | null; fileId: string | null; reconciledCount?: number }
+  | { ok: false; error: string }
+> {
   const session = sessionOverride ?? getDriveSession();
   if (!session) return { ok: false, error: 'Google Drive is not connected.' };
 
@@ -544,7 +690,7 @@ export async function loadWorkspaceFromDrive(
     const folderId = await ensureStudyOSFolder(session.accessToken);
     const fileId = await findDriveDataFile(session.accessToken, folderId, true);
     if (!fileId) {
-      return { ok: true, data: null, fileId: null };
+      return { ok: true, data: null, fileId: null, reconciledCount: 0 };
     }
 
     const res = await fetch(
@@ -574,24 +720,30 @@ export async function loadWorkspaceFromDrive(
       };
     }
 
+    const foundFolders = await findAllStudyOSFolders(session.accessToken);
+    const targetFolders = foundFolders.length > 0 ? foundFolders : [folderId];
+    const reconciled = await reconcileDriveFolderMaterials(
+      session.accessToken,
+      validated.data,
+      targetFolders,
+    );
+
     const current = getDriveSession();
     if (current && current.accessToken === session.accessToken) {
       saveDriveSession({ ...current, folderId, dataFileId: fileId });
     }
-    return { ok: true, data: validated.data, fileId };
+    return {
+      ok: true,
+      data: reconciled.data,
+      fileId,
+      reconciledCount: reconciled.addedCount,
+    };
   } catch (err) {
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Unable to load workspace from Google Drive.',
     };
   }
-}
-
-let lastKnownRemoteModifiedTime: string | null = null;
-let localDirtySinceSync = false;
-
-export function markDriveLocalDirty(): void {
-  localDirtySinceSync = true;
 }
 
 export async function saveWorkspaceToDrive(
@@ -694,13 +846,19 @@ export async function saveWorkspaceToDrive(
   }
 }
 
-export function scheduleDriveWorkspaceSync(getData: () => AppData | null): void {
+export function scheduleDriveWorkspaceSync(
+  getData: () => AppData | null,
+  applyRemote?: (d: AppData) => Promise<void>,
+): void {
   if (!getDriveSession()) return;
   if (driveSyncTimer) clearTimeout(driveSyncTimer);
   driveSyncTimer = setTimeout(() => {
     driveSyncTimer = null;
     const latest = getData();
-    if (latest && getDriveSession()) {
+    if (!latest || !getDriveSession()) return;
+    if (applyRemote) {
+      void syncWorkspaceWithDrive({ getData, applyRemote, mode: 'auto', silent: true });
+    } else {
       void saveWorkspaceToDrive(latest);
     }
   }, 2000);
@@ -980,11 +1138,19 @@ export async function trashDriveFile(fileId: string): Promise<boolean> {
 /* Two-way Cross-Device Google Drive Workspace Sync                 */
 /* ---------------------------------------------------------------- */
 
-let driveSyncInFlight: Promise<{
+export interface DriveWorkspaceSyncResult {
   ok: boolean;
   action?: 'pushed' | 'pulled' | 'merged' | 'noop';
+  addedMaterials?: number;
+  totalMaterials?: number;
   error?: string;
-}> | null = null;
+}
+
+let driveSyncInFlight: Promise<DriveWorkspaceSyncResult> | null = null;
+
+function sameWorkspaceContent(a: AppData, b: AppData): boolean {
+  return serialize({ ...a, lastUpdated: '' }) === serialize({ ...b, lastUpdated: '' });
+}
 
 async function fetchRemoteDataMeta(
   token: string,
@@ -1010,11 +1176,8 @@ export function syncWorkspaceWithDrive(opts: {
   applyRemote: (d: AppData) => Promise<void>;
   mode?: 'auto' | 'push' | 'pull';
   silent?: boolean;
-}): Promise<{
-  ok: boolean;
-  action?: 'pushed' | 'pulled' | 'merged' | 'noop';
-  error?: string;
-}> {
+  forceReconcileMaterials?: boolean;
+}): Promise<DriveWorkspaceSyncResult> {
   if (driveSyncInFlight) return driveSyncInFlight;
 
   driveSyncInFlight = (async () => {
@@ -1026,7 +1189,7 @@ export function syncWorkspaceWithDrive(opts: {
 
     const mode = opts.mode ?? 'auto';
     const localData = opts.getData();
-    if (!localData) return { ok: true, action: 'noop' as const };
+    if (!localData) return { ok: true, action: 'noop' as const, addedMaterials: 0, totalMaterials: 0 };
 
     if (!opts.silent || localDirtySinceSync) {
       updateDriveSnapshot({ syncStatus: 'syncing', error: null });
@@ -1036,22 +1199,85 @@ export function syncWorkspaceWithDrive(opts: {
       const folderId = await ensureStudyOSFolder(session.accessToken);
       const remoteMeta = await fetchRemoteDataMeta(session.accessToken, folderId);
 
+      // Branch A: No productivity-data.json on Drive yet.
       if (!remoteMeta) {
+        const { data: reconciledLocal, addedCount } = await reconcileDriveFolderMaterials(
+          session.accessToken,
+          localData,
+        );
+        if (addedCount > 0) {
+          await opts.applyRemote(reconciledLocal);
+          const pushed = await saveWorkspaceToDrive(reconciledLocal);
+          return pushed.ok
+            ? {
+                ok: true,
+                action: 'pulled' as const,
+                addedMaterials: addedCount,
+                totalMaterials: reconciledLocal.studyMaterials.length,
+              }
+            : { ok: false, error: pushed.error };
+        }
         if (mode === 'pull') {
           updateDriveSnapshot({ syncStatus: 'synced', error: null });
-          return { ok: true, action: 'noop' as const };
+          return {
+            ok: true,
+            action: 'noop' as const,
+            addedMaterials: 0,
+            totalMaterials: localData.studyMaterials.length,
+          };
         }
         const pushed = await saveWorkspaceToDrive(localData);
         return pushed.ok
-          ? { ok: true, action: 'pushed' as const }
+          ? {
+              ok: true,
+              action: 'pushed' as const,
+              addedMaterials: 0,
+              totalMaterials: localData.studyMaterials.length,
+            }
           : { ok: false, error: pushed.error };
       }
 
+      // Branch B: productivity-data.json exists on Drive.
+      const hadKnownRemote = lastKnownRemoteModifiedTime !== null;
       const remoteChanged =
-        remoteMeta.modifiedTime !== null &&
+        remoteMeta.modifiedTime === null ||
         remoteMeta.modifiedTime !== lastKnownRemoteModifiedTime;
 
-      if (mode !== 'push' && (remoteChanged || mode === 'pull')) {
+      if (mode === 'pull') {
+        const loaded = await loadWorkspaceFromDrive(session);
+        if (!loaded.ok) {
+          updateDriveSnapshot({ syncStatus: 'error', error: loaded.error });
+          return { ok: false, error: loaded.error };
+        }
+        if (remoteMeta.modifiedTime) {
+          lastKnownRemoteModifiedTime = remoteMeta.modifiedTime;
+        }
+        if (loaded.data) {
+          const reconciledAdded = loaded.reconciledCount ?? 0;
+          await opts.applyRemote(loaded.data);
+          localDirtySinceSync = false;
+          if (reconciledAdded > 0) {
+            const pushed = await saveWorkspaceToDrive(loaded.data);
+            if (!pushed.ok) {
+              return { ok: false, error: pushed.error };
+            }
+          } else {
+            updateDriveSnapshot({
+              syncStatus: 'synced',
+              lastSyncedAt: new Date().toISOString(),
+              error: null,
+            });
+          }
+          return {
+            ok: true,
+            action: 'pulled' as const,
+            addedMaterials: reconciledAdded,
+            totalMaterials: loaded.data.studyMaterials.length,
+          };
+        }
+      }
+
+      if (mode !== 'pull' && remoteChanged) {
         const loaded = await loadWorkspaceFromDrive(session);
         if (!loaded.ok) {
           updateDriveSnapshot({ syncStatus: 'error', error: loaded.error });
@@ -1062,35 +1288,104 @@ export function syncWorkspaceWithDrive(opts: {
         }
 
         if (loaded.data) {
-          const localMs = Date.parse(localData.lastUpdated) || 0;
-          const remoteMs = Date.parse(loaded.data.lastUpdated) || 0;
+          const remoteData = loaded.data;
+          const reconciledAdded = loaded.reconciledCount ?? 0;
 
-          if (mode === 'pull' || (!localDirtySinceSync && remoteMs > localMs)) {
-            await opts.applyRemote(loaded.data);
+          if (
+            (!localData.profile.onboarded && remoteData.profile.onboarded) ||
+            (hadKnownRemote && !localDirtySinceSync)
+          ) {
+            await opts.applyRemote(remoteData);
             localDirtySinceSync = false;
-            updateDriveSnapshot({
-              syncStatus: 'synced',
-              lastSyncedAt: new Date().toISOString(),
-              error: null,
-            });
-            return { ok: true, action: 'pulled' as const };
+            if (reconciledAdded > 0) {
+              const pushed = await saveWorkspaceToDrive(remoteData);
+              if (!pushed.ok) {
+                return { ok: false, error: pushed.error };
+              }
+            } else {
+              updateDriveSnapshot({
+                syncStatus: 'synced',
+                lastSyncedAt: new Date().toISOString(),
+                error: null,
+              });
+            }
+            return {
+              ok: true,
+              action: 'pulled' as const,
+              addedMaterials: reconciledAdded,
+              totalMaterials: remoteData.studyMaterials.length,
+            };
           }
 
-          if (localDirtySinceSync && remoteMs > localMs) {
-            const merged = mergeAppData(localData, loaded.data);
+          // First sync of a session (!hadKnownRemote) or concurrent local edits (localDirtySinceSync):
+          // always merge rather than letting clock skew or newer empty local state overwrite Drive!
+          const merged = mergeAppData(localData, remoteData);
+          const localNeedsUpdate = !sameWorkspaceContent(localData, merged);
+          const remoteNeedsPush =
+            localDirtySinceSync ||
+            mode === 'push' ||
+            reconciledAdded > 0 ||
+            !sameWorkspaceContent(remoteData, merged);
+
+          if (localNeedsUpdate) {
             await opts.applyRemote(merged);
+          }
+
+          if (remoteNeedsPush) {
             const pushed = await saveWorkspaceToDrive(merged);
             return pushed.ok
-              ? { ok: true, action: 'merged' as const }
+              ? {
+                  ok: true,
+                  action: localNeedsUpdate ? ('merged' as const) : ('pushed' as const),
+                  addedMaterials: reconciledAdded,
+                  totalMaterials: merged.studyMaterials.length,
+                }
               : { ok: false, error: pushed.error };
           }
+
+          localDirtySinceSync = false;
+          updateDriveSnapshot({
+            syncStatus: 'synced',
+            lastSyncedAt: new Date().toISOString(),
+            error: null,
+          });
+          return {
+            ok: true,
+            action: localNeedsUpdate ? ('pulled' as const) : ('noop' as const),
+            addedMaterials: reconciledAdded,
+            totalMaterials: merged.studyMaterials.length,
+          };
+        }
+      }
+
+      if (!remoteChanged && (opts.forceReconcileMaterials || !opts.silent)) {
+        const { data: reconciled, addedCount } = await reconcileDriveFolderMaterials(
+          session.accessToken,
+          localData,
+        );
+        if (addedCount > 0) {
+          await opts.applyRemote(reconciled);
+          const pushed = await saveWorkspaceToDrive(reconciled);
+          return pushed.ok
+            ? {
+                ok: true,
+                action: 'pulled' as const,
+                addedMaterials: addedCount,
+                totalMaterials: reconciled.studyMaterials.length,
+              }
+            : { ok: false, error: pushed.error };
         }
       }
 
       if (localDirtySinceSync || mode === 'push') {
         const pushed = await saveWorkspaceToDrive(localData);
         return pushed.ok
-          ? { ok: true, action: 'pushed' as const }
+          ? {
+              ok: true,
+              action: 'pushed' as const,
+              addedMaterials: 0,
+              totalMaterials: localData.studyMaterials.length,
+            }
           : { ok: false, error: pushed.error };
       }
 
@@ -1099,7 +1394,12 @@ export function syncWorkspaceWithDrive(opts: {
         lastSyncedAt: currentSnapshot.lastSyncedAt ?? new Date().toISOString(),
         error: null,
       });
-      return { ok: true, action: 'noop' as const };
+      return {
+        ok: true,
+        action: 'noop' as const,
+        addedMaterials: 0,
+        totalMaterials: localData.studyMaterials.length,
+      };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Drive sync failed.';
       updateDriveSnapshot({ syncStatus: 'error', error: msg });

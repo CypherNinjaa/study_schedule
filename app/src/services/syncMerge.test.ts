@@ -143,4 +143,65 @@ describe('mergeAppData', () => {
     expect(merged.studyMaterials.map((m) => m.id)).toEqual(['mat_keep']);
     expect(merged.deletedMaterialIds?.mat_1).toBe('2026-12-02T12:10:00.000Z');
   });
+
+  it('respects drive:<id> tombstones and deduplicates synthetic Drive entries sharing driveFileId', () => {
+    const pc = createDefaultData('2026-12-02T10:00:00.000Z');
+    pc.lastUpdated = '2026-12-02T12:00:00.000Z';
+    pc.studyMaterials = [
+      {
+        id: 'mat_pc_authored',
+        title: 'Linear Algebra Annotated Slides',
+        description: 'With custom subject link',
+        type: 'pdf',
+        subjectId: 'sub_math',
+        topicId: null,
+        tags: ['unit1', 'exam'],
+        cloudProvider: 'gdrive',
+        driveFileId: 'drive_shared_1',
+        fileName: 'slides.pdf',
+        createdAt: '2026-12-02T10:00:00.000Z',
+        lastOpenedAt: null,
+      },
+    ];
+
+    const phone = createDefaultData('2026-12-02T10:00:00.000Z');
+    phone.lastUpdated = '2026-12-02T12:05:00.000Z';
+    phone.deletedMaterialIds = {
+      'drive:drive_deleted_2': '2026-12-02T12:05:00.000Z',
+    };
+    phone.studyMaterials = [
+      {
+        id: 'mat_drv_drive_shared_1',
+        title: 'slides',
+        description: '',
+        type: 'pdf',
+        subjectId: null,
+        topicId: null,
+        tags: [],
+        cloudProvider: 'gdrive',
+        driveFileId: 'drive_shared_1',
+        fileName: 'slides.pdf',
+        createdAt: '2026-12-02T12:04:00.000Z',
+        lastOpenedAt: null,
+      },
+      {
+        id: 'mat_old_deleted',
+        title: 'Deleted Drive Deck',
+        description: '',
+        type: 'pdf',
+        subjectId: null,
+        topicId: null,
+        tags: [],
+        cloudProvider: 'gdrive',
+        driveFileId: 'drive_deleted_2',
+        createdAt: '2026-12-02T10:01:00.000Z',
+        lastOpenedAt: null,
+      },
+    ];
+
+    const merged = mergeAppData(phone, pc, '2026-12-02');
+    expect(merged.studyMaterials).toHaveLength(1);
+    expect(merged.studyMaterials[0].id).toBe('mat_pc_authored');
+    expect(merged.studyMaterials[0].title).toBe('Linear Algebra Annotated Slides');
+  });
 });

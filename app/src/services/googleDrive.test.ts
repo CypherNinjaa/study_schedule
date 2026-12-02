@@ -8,6 +8,9 @@ import {
   listDriveFolderEntries,
   loadWorkspaceFromDrive,
   parseFolderUploadFiles,
+  reconcileDriveFolderMaterials,
+  resetDriveSyncState,
+  syncWorkspaceWithDrive,
   uploadFolderToDrive,
   type DriveSession,
 } from './googleDrive';
@@ -119,26 +122,27 @@ describe('loadWorkspaceFromDrive', () => {
   });
 });
 
+function stubSessionWindow(session: DriveSession) {
+  const store = new Map<string, string>([['pos:gdrive-session', JSON.stringify(session)]]);
+  vi.stubGlobal('window', {
+    sessionStorage: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    },
+  });
+}
+
 describe('folder upload & cloud listing', () => {
   afterEach(() => {
+    resetDriveSyncState();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
-
-  function stubSessionWindow(session: DriveSession) {
-    const store = new Map<string, string>([['pos:gdrive-session', JSON.stringify(session)]]);
-    vi.stubGlobal('window', {
-      sessionStorage: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => {
-          store.set(k, v);
-        },
-        removeItem: (k: string) => {
-          store.delete(k);
-        },
-      },
-    });
-  }
 
   it('parses webkitRelativePath subfolders and filters system junk', () => {
     const mk = (name: string, rel: string, size = 100) => {
@@ -259,5 +263,252 @@ describe('folder upload & cloud listing', () => {
       kind: 'file',
       size: 2048,
     });
+  });
+});
+
+describe('reconcileDriveFolderMaterials & cross-device syncWorkspaceWithDrive', () => {
+  afterEach(() => {
+    resetDriveSyncState();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('discovers uploaded Drive files & folders while skipping JSON, existing materials, and tombstones', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('StudyOS%20Materials')) {
+          return new Response(
+            JSON.stringify({ files: [{ id: 'folder-root', name: 'StudyOS Materials' }] }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('folder-root')) {
+          return new Response(
+            JSON.stringify({
+              files: [
+                { id: 'json-1', name: 'productivity-data.json', mimeType: 'application/json' },
+                { id: 'd-already', name: 'Existing.pdf', mimeType: 'application/pdf', size: '1024' },
+                { id: 'd-tomb-drive', name: 'Removed.pdf', mimeType: 'application/pdf', size: '500' },
+                { id: 'd-tomb-synth', name: 'Removed2.pdf', mimeType: 'application/pdf', size: '500' },
+                { id: 'd-new-pdf', name: 'Unit1-Notes.pdf', mimeType: 'application/pdf', size: '4096' },
+                {
+                  id: 'd-new-dir',
+                  name: 'Data Science Folder',
+                  mimeType: 'application/vnd.google-apps.folder',
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+
+    const data = createDefaultData('2026-12-03T10:00:00.000Z');
+    data.studyMaterials = [
+      {
+        id: 'mat_existing',
+        title: 'Existing',
+        description: '',
+        type: 'pdf',
+        subjectId: null,
+        topicId: null,
+        tags: [],
+        cloudProvider: 'gdrive',
+        driveFileId: 'd-already',
+        createdAt: '2026-12-03T09:00:00.000Z',
+        lastOpenedAt: null,
+      },
+    ];
+    data.deletedMaterialIds = {
+      'drive:d-tomb-drive': '2026-12-03T09:30:00.000Z',
+      mat_drv_d_tomb_unused: '2026-12-03T09:30:00.000Z',
+      'mat_drv_d-tomb-synth': '2026-12-03T09:30:00.000Z',
+    };
+
+    const res = await reconcileDriveFolderMaterials('ya29.test', data);
+    expect(res.addedCount).toBe(2);
+    expect(res.data.studyMaterials.map((m) => [m.driveFileId, m.type, m.title])).toEqual([
+      ['d-already', 'pdf', 'Existing'],
+      ['d-new-pdf', 'pdf', 'Unit1-Notes'],
+      ['d-new-dir', 'folder', 'Data Science Folder'],
+    ]);
+  });
+
+  it('merges PC uploaded materials onto Phone even when Phone has a newer lastUpdated timestamp', async () => {
+    stubSessionWindow({ accessToken: 'ya29.phone', expiresAt: Date.now() + 3600_000 });
+
+    const pcRemote = createDefaultData('2026-12-03T10:00:00.000Z');
+    pcRemote.profile.onboarded = true;
+    pcRemote.lastUpdated = '2026-12-03T10:05:00.000Z';
+    pcRemote.studyMaterials = [
+      {
+        id: 'mat_pc_pdf',
+        title: 'Lecture Slides',
+        description: 'Uploaded from PC',
+        type: 'pdf',
+        subjectId: null,
+        topicId: null,
+        tags: ['ds'],
+        cloudProvider: 'gdrive',
+        driveFileId: 'drv_pc_1',
+        fileName: 'Lecture Slides.pdf',
+        createdAt: '2026-12-03T10:04:00.000Z',
+        lastOpenedAt: null,
+      },
+    ];
+
+    const phoneLocal = createDefaultData('2026-12-03T12:00:00.000Z');
+    phoneLocal.profile.onboarded = true;
+    phoneLocal.lastUpdated = '2026-12-03T12:00:00.000Z'; // NEWER than remote!
+    phoneLocal.studyMaterials = [];
+
+    let currentLocal = phoneLocal;
+    let patchedJsonOnDrive: string | null = null;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        const method = init?.method || 'GET';
+        if (u.includes('StudyOS%20Materials')) {
+          return new Response(
+            JSON.stringify({ files: [{ id: 'folder-root', name: 'StudyOS Materials' }] }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('productivity-data.json')) {
+          return new Response(
+            JSON.stringify({
+              files: [{ id: 'data-1', name: 'productivity-data.json', modifiedTime: '2026-12-03T10:05:00.000Z' }],
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/files/data-1?fields=id,modifiedTime')) {
+          return new Response(
+            JSON.stringify({ id: 'data-1', modifiedTime: '2026-12-03T10:05:00.000Z' }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/files/data-1?alt=media')) {
+          return new Response(serialize(pcRemote), { status: 200 });
+        }
+        if (u.includes('folder-root')) {
+          return new Response(
+            JSON.stringify({
+              files: [
+                { id: 'drv_pc_1', name: 'Lecture Slides.pdf', mimeType: 'application/pdf', size: '2048' },
+                { id: 'drv_pc_dir', name: 'ML Folder', mimeType: 'application/vnd.google-apps.folder' },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/upload/drive/v3/files/data-1') && method === 'PATCH') {
+          patchedJsonOnDrive = String(init?.body || '');
+          return new Response(
+            JSON.stringify({ id: 'data-1', modifiedTime: '2026-12-03T12:01:00.000Z' }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+
+    const res = await syncWorkspaceWithDrive({
+      getData: () => currentLocal,
+      applyRemote: async (d) => {
+        currentLocal = d;
+      },
+      mode: 'auto',
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.totalMaterials).toBe(2);
+    expect(currentLocal.studyMaterials.map((m) => m.driveFileId)).toEqual(['drv_pc_1', 'drv_pc_dir']);
+    expect(patchedJsonOnDrive).toContain('drv_pc_dir');
+    expect(patchedJsonOnDrive).toContain('drv_pc_1');
+  });
+
+  it('reconciles uploaded Drive folder contents on manual pull (Restore from Drive) even when JSON lacked them', async () => {
+    stubSessionWindow({ accessToken: 'ya29.restore', expiresAt: Date.now() + 3600_000 });
+
+    const remoteEmptyMats = createDefaultData('2026-12-03T10:00:00.000Z');
+    remoteEmptyMats.profile.onboarded = true;
+    remoteEmptyMats.studyMaterials = [];
+
+    let currentLocal = createDefaultData('2026-12-03T11:00:00.000Z');
+    currentLocal.profile.onboarded = true;
+    let pushedToDrive = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        const method = init?.method || 'GET';
+        if (u.includes('StudyOS%20Materials')) {
+          return new Response(
+            JSON.stringify({ files: [{ id: 'folder-root', name: 'StudyOS Materials' }] }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('productivity-data.json')) {
+          return new Response(
+            JSON.stringify({
+              files: [{ id: 'data-1', name: 'productivity-data.json', modifiedTime: '2026-12-03T10:00:00.000Z' }],
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/files/data-1?fields=id,modifiedTime')) {
+          return new Response(
+            JSON.stringify({ id: 'data-1', modifiedTime: '2026-12-03T10:00:00.000Z' }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/files/data-1?alt=media')) {
+          return new Response(serialize(remoteEmptyMats), { status: 200 });
+        }
+        if (u.includes('folder-root')) {
+          return new Response(
+            JSON.stringify({
+              files: [
+                { id: 'drv_orphan_1', name: 'Syllabus.pdf', mimeType: 'application/pdf', size: '5120' },
+                { id: 'drv_orphan_dir', name: 'PYQ Folder', mimeType: 'application/vnd.google-apps.folder' },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/upload/drive/v3/files/data-1') && method === 'PATCH') {
+          pushedToDrive = true;
+          return new Response(
+            JSON.stringify({ id: 'data-1', modifiedTime: '2026-12-03T11:05:00.000Z' }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+
+    const res = await syncWorkspaceWithDrive({
+      getData: () => currentLocal,
+      applyRemote: async (d) => {
+        currentLocal = d;
+      },
+      mode: 'pull',
+      forceReconcileMaterials: true,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.action).toBe('pulled');
+    expect(res.addedMaterials).toBe(2);
+    expect(res.totalMaterials).toBe(2);
+    expect(currentLocal.studyMaterials.map((m) => m.title)).toEqual(['Syllabus', 'PYQ Folder']);
+    expect(pushedToDrive).toBe(true);
   });
 });

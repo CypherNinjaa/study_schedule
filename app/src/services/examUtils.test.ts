@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { Exam, ExamSubjectEntry } from '@/types';
+import type { Exam, ExamSubjectEntry, Subject } from '@/types';
 import {
+  applySyllabusItemsChecked,
   buildExamSuggestions,
   computeNextSlotTime,
   getExamDateInfo,
   getExamEntries,
   getExamProgress,
+  groupExamSyllabusByModule,
   normalizeExamPayload,
 } from './examUtils';
 
@@ -199,5 +201,111 @@ describe('examUtils', () => {
     expect(payload.venue).toBe('LAB-2');
     expect(payload.syllabus.map((s) => s.id)).toEqual(['s1', 'j1']);
     expect(payload.syllabusChecked).toEqual(['j1']);
+  });
+
+  it('groups syllabus topics by module with counts, partial state, fallback ordering, and null subject handling', () => {
+    const subject: Subject = {
+      id: 'sub_ds',
+      code: 'CSIT379',
+      name: 'Data Science',
+      teacher: '',
+      credits: 4,
+      difficulty: 3,
+      targetMinutes: 1800,
+      color: '#3b82f6',
+      topics: [
+        { id: 't1', title: 'Introduction to data science', module: 'Module I — Foundations', done: false },
+        { id: 't2', title: 'Analysis vs reporting', module: 'Module I — Foundations', done: false },
+        { id: 't3', title: 'Computer Vision', module: 'Module II — Inference & Analytics', done: false },
+        { id: 't4', title: 'Streaming data', module: 'Module II — Inference & Analytics', done: false },
+        { id: 't5', title: 'Untagged topic', module: '   ', done: false },
+      ],
+      assignments: [],
+      examDate: null,
+      notes: '',
+      archived: false,
+    };
+
+    const syllabus = [
+      { id: 's1', text: 'Introduction to data science', topicId: 't1' },
+      { id: 's_custom', text: 'Formula sheet review' },
+      { id: 's2', text: 'computer vision' }, // case-insensitive title fallback
+      { id: 's3', text: 'Analysis vs reporting', topicId: 't2' },
+      { id: 's4', text: 'Streaming data', topicId: 't4' },
+      { id: 's5', text: 'Untagged topic', topicId: 't5' },
+    ];
+
+    const groups = groupExamSyllabusByModule(
+      syllabus,
+      ['s1', 's2', 's4', 'stale_id'],
+      subject,
+    );
+
+    expect(groups.map((g) => g.name)).toEqual([
+      'Module I — Foundations',
+      'Module II — Inference & Analytics',
+      'General Topics',
+    ]);
+    expect(groups[0]).toMatchObject({
+      isFallback: false,
+      checkedCount: 1,
+      totalCount: 2,
+      allChecked: false,
+      someChecked: true,
+    });
+    expect(groups[0].items.map((i) => i.id)).toEqual(['s1', 's3']);
+
+    expect(groups[1]).toMatchObject({
+      isFallback: false,
+      checkedCount: 2,
+      totalCount: 2,
+      allChecked: true,
+      someChecked: false,
+    });
+
+    expect(groups[2]).toMatchObject({
+      isFallback: true,
+      checkedCount: 0,
+      totalCount: 2,
+      allChecked: false,
+      someChecked: false,
+    });
+    expect(groups[2].items.map((i) => i.id)).toEqual(['s_custom', 's5']);
+
+    const nullSubjectGroups = groupExamSyllabusByModule(syllabus, ['s1'], null);
+    expect(nullSubjectGroups).toHaveLength(1);
+    expect(nullSubjectGroups[0]).toMatchObject({
+      name: 'General Topics',
+      isFallback: true,
+      checkedCount: 1,
+      totalCount: 6,
+      allChecked: false,
+      someChecked: true,
+    });
+  });
+
+  it('applies bulk module check and uncheck without duplicating or touching unrelated items', () => {
+    const syllabus = [
+      { id: 'm1_a', text: 'M1 A' },
+      { id: 'm1_b', text: 'M1 B' },
+      { id: 'm2_a', text: 'M2 A' },
+      { id: 'm2_b', text: 'M2 B' },
+    ];
+
+    const checked = applySyllabusItemsChecked(
+      syllabus,
+      ['m1_a', 'm2_a'],
+      ['m1_a', 'm1_b', 'non_existent'],
+      true,
+    );
+    expect(checked).toEqual(['m1_a', 'm2_a', 'm1_b']);
+
+    const unchecked = applySyllabusItemsChecked(
+      syllabus,
+      checked,
+      ['m1_a', 'm1_b'],
+      false,
+    );
+    expect(unchecked).toEqual(['m2_a']);
   });
 });

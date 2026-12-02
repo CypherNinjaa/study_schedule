@@ -1,4 +1,4 @@
-import type { AppData, DailyLog } from '@/types';
+import type { AppData, DailyLog, StudyMaterial } from '@/types';
 import { runRollup } from './rollup';
 import { todayISO } from '@/utils/date';
 
@@ -124,15 +124,70 @@ export function mergeAppData(local: AppData, remote: AppData, nowDate = todayISO
   };
 
   const deletedMap = merged.deletedMaterialIds ?? {};
-  merged.studyMaterials = mergeById(primary.studyMaterials, secondary.studyMaterials).filter((mat) => {
-    const deletedAt = deletedMap[mat.id];
-    if (!deletedAt) return true;
-    const deletedMs = Date.parse(deletedAt) || 0;
-    return itemTimestamp(mat) > deletedMs;
-  });
+  merged.studyMaterials = mergeStudyMaterials(
+    primary.studyMaterials,
+    secondary.studyMaterials,
+    deletedMap,
+  );
 
   runRollup(merged, nowDate);
   return merged;
+}
+
+function isSyntheticDriveMaterial(m: StudyMaterial): boolean {
+  return m.id.startsWith('mat_drv_');
+}
+
+function materialRichness(m: StudyMaterial): number {
+  return (m.subjectId ? 1 : 0) + m.tags.length + (m.description.trim() ? 1 : 0);
+}
+
+function shouldReplaceMaterial(candidate: StudyMaterial, existing: StudyMaterial): boolean {
+  const candSynth = isSyntheticDriveMaterial(candidate);
+  const existSynth = isSyntheticDriveMaterial(existing);
+  if (candSynth !== existSynth) return !candSynth;
+
+  const candTs = itemTimestamp(candidate);
+  const existTs = itemTimestamp(existing);
+  if (candTs !== existTs) return candTs > existTs;
+
+  return materialRichness(candidate) > materialRichness(existing);
+}
+
+function mergeStudyMaterials(
+  primaryList: StudyMaterial[],
+  secondaryList: StudyMaterial[],
+  deletedMap: Record<string, string>,
+): StudyMaterial[] {
+  const survived = mergeById(primaryList, secondaryList).filter((mat) => {
+    const idDeletedAt = deletedMap[mat.id];
+    const driveDeletedAt = mat.driveFileId ? deletedMap[`drive:${mat.driveFileId}`] : undefined;
+    if (!idDeletedAt && !driveDeletedAt) return true;
+    const deletedMs = Math.max(
+      idDeletedAt ? Date.parse(idDeletedAt) || 0 : 0,
+      driveDeletedAt ? Date.parse(driveDeletedAt) || 0 : 0,
+    );
+    return itemTimestamp(mat) > deletedMs;
+  });
+
+  const out: StudyMaterial[] = [];
+  const indexByDriveId = new Map<string, number>();
+
+  for (const mat of survived) {
+    if (!mat.driveFileId) {
+      out.push(mat);
+      continue;
+    }
+    const prevIdx = indexByDriveId.get(mat.driveFileId);
+    if (prevIdx === undefined) {
+      indexByDriveId.set(mat.driveFileId, out.length);
+      out.push(mat);
+    } else if (shouldReplaceMaterial(mat, out[prevIdx])) {
+      out[prevIdx] = mat;
+    }
+  }
+
+  return out;
 }
 
 function mergeDeletedIds(
