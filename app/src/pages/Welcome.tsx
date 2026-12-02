@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -11,6 +11,7 @@ import {
   GraduationCap,
   HardDrive,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Target,
@@ -70,6 +71,80 @@ export function Welcome() {
   const seededHabits = data?.habits ?? [];
   const [pickedHabits, setPickedHabits] = useState<string[]>(seededHabits.map((h) => h.id));
 
+  const restoreFromSession = useCallback(
+    async (session: DriveSession, opts?: { silentIfMissing?: boolean }): Promise<boolean> => {
+      const loaded = await loadWorkspaceFromDrive(session);
+      if (!loaded.ok) {
+        if (!opts?.silentIfMissing) {
+          setDriveError(loaded.error);
+          toast({ kind: 'error', title: 'Google Drive check failed', message: loaded.error });
+        }
+        return false;
+      }
+
+      const remote = loaded.data;
+      const isReturning = Boolean(
+        remote &&
+          (remote.profile.onboarded ||
+            remote.tasks.length > 0 ||
+            remote.studySessions.length > 0 ||
+            remote.studyMaterials.length > 0 ||
+            remote.exams.length > 0 ||
+            remote.xp.total > 0),
+      );
+
+      if (remote && isReturning) {
+        const restored = {
+          ...remote,
+          profile: {
+            ...remote.profile,
+            onboarded: true,
+            name: remote.profile.name || session.displayName || 'Student',
+            avatar: remote.profile.avatar || session.photoUrl || undefined,
+          },
+        };
+        await applyDriveWorkspace(restored);
+        toast({
+          kind: 'success',
+          title: `Welcome back, ${restored.profile.name}`,
+          message: `Restored workspace & materials from ${session.email || 'Google Drive'}.`,
+        });
+        return true;
+      }
+
+      if (!opts?.silentIfMissing) {
+        toast({
+          kind: 'success',
+          title: `Signed in as ${session.displayName || session.email || 'Google user'}`,
+          message: 'Your study data and uploaded materials will auto-save to "StudyOS Materials".',
+        });
+      }
+      return false;
+    },
+    [applyDriveWorkspace, toast],
+  );
+
+  // Auto-check Google Drive when an existing session is already active (e.g. mobile refresh after laptop backup).
+  useEffect(() => {
+    if (!driveSession || !data) return;
+    let active = true;
+    void (async () => {
+      setDriveBusy(true);
+      try {
+        if (active) {
+          await restoreFromSession(driveSession, { silentIfMissing: true });
+        }
+      } finally {
+        if (active) setDriveBusy(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+    // Only re-run if the connected token itself changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [driveSession?.accessToken]);
+
   if (!data) return null;
 
   const visibleSteps: readonly number[] = driveSession
@@ -94,6 +169,24 @@ export function Welcome() {
     }
   };
 
+  const handleCheckDriveRestore = async () => {
+    if (!driveSession) return;
+    setDriveBusy(true);
+    setDriveError(null);
+    try {
+      const restored = await restoreFromSession(driveSession);
+      if (!restored) {
+        toast({
+          kind: 'info',
+          title: 'No existing backup found in Drive',
+          message: 'Click "Backup JSON now" in Settings on your other device first, then tap Restore.',
+        });
+      }
+    } finally {
+      setDriveBusy(false);
+    }
+  };
+
   const handleConnectGoogleDrive = async () => {
     setDriveBusy(true);
     setDriveError(null);
@@ -104,36 +197,12 @@ export function Welcome() {
         setName(session.displayName);
       }
 
-      const loaded = await loadWorkspaceFromDrive(session);
-      if (loaded.ok && loaded.data && loaded.data.profile.onboarded) {
-        const restored =
-          session.photoUrl && !loaded.data.profile.avatar
-            ? {
-                ...loaded.data,
-                profile: {
-                  ...loaded.data.profile,
-                  avatar: session.photoUrl,
-                  name: loaded.data.profile.name || session.displayName || 'Student',
-                },
-              }
-            : loaded.data;
-        await applyDriveWorkspace(restored);
-        toast({
-          kind: 'success',
-          title: `Welcome back, ${restored.profile.name}`,
-          message: `Synced workspace & materials for ${session.email || 'your Google account'}.`,
-        });
-        return;
-      }
+      const restored = await restoreFromSession(session);
+      if (restored) return;
 
       if (!storageMode) {
         await continueLocalOnly();
       }
-      toast({
-        kind: 'success',
-        title: `Signed in as ${session.displayName || session.email || 'Google user'}`,
-        message: 'Your study data and uploaded materials will auto-save to "StudyOS Materials".',
-      });
       if (step <= 2) {
         setStep(3);
       }
@@ -243,14 +312,26 @@ export function Welcome() {
                           )}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        disabled={driveBusy}
-                        onClick={() => void handleConnectGoogleDrive()}
-                        className="btn-outline btn-xs shrink-0"
-                      >
-                        Switch
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={driveBusy}
+                          onClick={() => void handleCheckDriveRestore()}
+                          className="btn-outline btn-xs gap-1 text-accent border-accent/40"
+                          title="Check Google Drive for an existing backup"
+                        >
+                          <RefreshCw size={11} className={driveBusy ? 'animate-spin' : ''} />
+                          Restore
+                        </button>
+                        <button
+                          type="button"
+                          disabled={driveBusy}
+                          onClick={() => void handleConnectGoogleDrive()}
+                          className="btn-outline btn-xs"
+                        >
+                          Switch
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <button

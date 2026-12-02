@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react';
 import {
   AlertCircle,
   Check,
@@ -15,11 +16,19 @@ import {
 import { useDataStore } from '@/store/useDataStore';
 import { useSyncStore } from '@/store/useSyncStore';
 import { useUiStore } from '@/store/useUiStore';
+import { useFeedbackStore } from '@/store/useFeedbackStore';
+import {
+  getDriveServerSnapshot,
+  getDriveStateSnapshot,
+  saveWorkspaceToDrive,
+  subscribeDriveState,
+} from '@/services/googleDrive';
 import { toggleThemeWithTransition } from '@/utils/themeTransition';
 import { NAV } from './nav';
 import { cn } from '@/utils/misc';
 
 function SaveIndicator() {
+  const data = useDataStore((s) => s.data);
   const saveState = useDataStore((s) => s.saveState);
   const fileName = useDataStore((s) => s.fileName);
   const storageMode = useDataStore((s) => s.storageMode);
@@ -33,9 +42,36 @@ function SaveIndicator() {
   const syncError = useSyncStore((s) => s.error);
   const hasPendingPush = useSyncStore((s) => s.hasPendingPush);
   const syncNow = useSyncStore((s) => s.syncNow);
+  const toast = useFeedbackStore((s) => s.toast);
+
+  const driveState = useSyncExternalStore(
+    subscribeDriveState,
+    getDriveStateSnapshot,
+    getDriveServerSnapshot,
+  );
 
   const hasFile = storageMode === 'file';
   const hasGist = Boolean(syncConfig);
+  const hasDrive = Boolean(driveState.session);
+
+  const triggerManualSync = async () => {
+    await saveNow();
+    if (hasGist) {
+      await syncNow('auto');
+    }
+    if (hasDrive && data) {
+      const res = await saveWorkspaceToDrive(data);
+      if (res.ok) {
+        toast({
+          kind: 'success',
+          title: 'Synced to Google Drive',
+          message: 'Updated productivity-data.json in "StudyOS Materials".',
+        });
+      } else {
+        toast({ kind: 'error', title: 'Google Drive sync failed', message: res.error });
+      }
+    }
+  };
 
   if (saveState === 'disconnected') {
     return (
@@ -55,7 +91,7 @@ function SaveIndicator() {
     );
   }
 
-  if (!hasFile && !hasGist) {
+  if (!hasFile && !hasGist && !hasDrive) {
     return (
       <div className="flex items-center gap-1.5">
         <span className="chip gap-1.5 text-xs text-muted" title="Data is currently kept in browser storage only">
@@ -84,6 +120,20 @@ function SaveIndicator() {
     );
   }
 
+  if (hasDrive && driveState.syncStatus === 'error' && !hasGist) {
+    return (
+      <button
+        type="button"
+        onClick={() => void triggerManualSync()}
+        className="chip gap-1.5 border-danger/40 text-danger hover:bg-elevated transition-colors cursor-pointer"
+        title={driveState.error ?? 'Click to retry Google Drive sync'}
+      >
+        <AlertCircle size={13} />
+        <span className="hidden sm:inline">Drive sync failed · Retry</span>
+      </button>
+    );
+  }
+
   if (hasGist && syncStatus === 'offline') {
     return (
       <span
@@ -102,7 +152,7 @@ function SaveIndicator() {
     return (
       <button
         type="button"
-        onClick={() => void syncNow('auto')}
+        onClick={() => void triggerManualSync()}
         className="chip gap-1.5 border-danger/40 text-danger hover:bg-elevated transition-colors"
         title={syncError ?? 'Click to retry GitHub Gist sync'}
       >
@@ -119,6 +169,10 @@ function SaveIndicator() {
   if (saveState === 'saving') {
     icon = <Loader2 size={13} className="animate-spin text-accent" />;
     label = hasFile ? 'Saving to local file…' : 'Saving locally…';
+  } else if (hasDrive && driveState.syncStatus === 'syncing') {
+    icon = <Loader2 size={13} className="animate-spin text-accent" />;
+    label = 'Syncing to Drive…';
+    title = 'Updating productivity-data.json in Google Drive';
   } else if (hasGist && syncStatus === 'syncing') {
     icon = <Loader2 size={13} className="animate-spin text-accent" />;
     label = 'Saving to Gist…';
@@ -129,6 +183,18 @@ function SaveIndicator() {
   } else if (hasGist && hasPendingPush) {
     icon = <Loader2 size={13} className="animate-spin text-muted" />;
     label = hasFile ? 'Saved locally · Queued for Gist' : 'Queued for Gist…';
+  } else if (hasDrive && hasFile) {
+    icon = <Cloud size={13} className="text-ok" />;
+    label = 'Local & Drive synced';
+    title = `Google Drive (${driveState.session?.email || 'connected'}) — click to sync now`;
+  } else if (hasDrive && hasGist) {
+    icon = <Cloud size={13} className="text-ok" />;
+    label = 'Drive & Gist synced';
+    title = `Click to sync Google Drive & GitHub Gist now`;
+  } else if (hasDrive) {
+    icon = <Cloud size={13} className="text-ok" />;
+    label = 'Synced to Drive';
+    title = `Google Drive (${driveState.session?.email || 'connected'}${driveState.lastSyncedAt ? ` · ${new Date(driveState.lastSyncedAt).toLocaleTimeString()}` : ''}) — click to sync now`;
   } else if (hasFile && hasGist) {
     icon = <Check size={13} className="text-ok" />;
     label = 'Saved · Local & Gist';
@@ -146,7 +212,7 @@ function SaveIndicator() {
   return (
     <button
       type="button"
-      onClick={() => (hasGist ? void syncNow('auto') : void saveNow())}
+      onClick={() => void triggerManualSync()}
       className="chip gap-1.5 transition-colors hover:bg-elevated hover:text-ink cursor-pointer"
       title={title}
     >

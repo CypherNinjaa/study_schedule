@@ -93,19 +93,62 @@ export function getDriveSession(nowMs = Date.now()): DriveSession | null {
   return null;
 }
 
+export interface DriveSyncSnapshot {
+  session: DriveSession | null;
+  syncStatus: 'idle' | 'syncing' | 'synced' | 'error';
+  lastSyncedAt: string | null;
+  error: string | null;
+}
+
+const driveListeners = new Set<() => void>();
+let currentSnapshot: DriveSyncSnapshot = {
+  session: getDriveSession(),
+  syncStatus: 'idle',
+  lastSyncedAt: null,
+  error: null,
+};
+const SERVER_SNAPSHOT: DriveSyncSnapshot = {
+  session: null,
+  syncStatus: 'idle',
+  lastSyncedAt: null,
+  error: null,
+};
+
+function updateDriveSnapshot(patch: Partial<DriveSyncSnapshot>): void {
+  currentSnapshot = { ...currentSnapshot, ...patch };
+  for (const l of driveListeners) l();
+}
+
+export function subscribeDriveState(listener: () => void): () => void {
+  driveListeners.add(listener);
+  return () => driveListeners.delete(listener);
+}
+
+export function getDriveStateSnapshot(): DriveSyncSnapshot {
+  return currentSnapshot;
+}
+
+export function getDriveServerSnapshot(): DriveSyncSnapshot {
+  return SERVER_SNAPSHOT;
+}
+
 function saveDriveSession(session: DriveSession | null): void {
-  if (typeof window === 'undefined' || typeof window.sessionStorage === 'undefined') {
-    return;
-  }
-  try {
-    if (!session) {
-      window.sessionStorage.removeItem(SESSION_KEY);
-    } else {
-      window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  if (typeof window !== 'undefined' && typeof window.sessionStorage !== 'undefined') {
+    try {
+      if (!session) {
+        window.sessionStorage.removeItem(SESSION_KEY);
+      } else {
+        window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      }
+    } catch {
+      /* ignore storage quota errors */
     }
-  } catch {
-    /* ignore storage quota errors */
   }
+  updateDriveSnapshot({
+    session,
+    syncStatus: session ? currentSnapshot.syncStatus : 'idle',
+    error: session ? currentSnapshot.error : null,
+  });
 }
 
 export function loadGoogleIdentityScript(): Promise<void> {
@@ -260,7 +303,7 @@ export async function ensureStudyOSFolder(token: string): Promise<string> {
     `name = '${STUDYOS_FOLDER_NAME}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
   );
   const listRes = await fetch(
-    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=5`,
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&orderBy=createdTime%20asc&pageSize=5`,
     { headers: { Authorization: `Bearer ${token}` } },
   );
 
@@ -455,30 +498,39 @@ let driveSyncTimer: ReturnType<typeof setTimeout> | null = null;
 export async function findDriveDataFile(
   token: string,
   folderId: string,
+  skipCache = false,
 ): Promise<string | null> {
   const existing = getDriveSession();
-  if (existing?.dataFileId && existing.accessToken === token) {
+  if (!skipCache && existing?.dataFileId && existing.accessToken === token) {
     return existing.dataFileId;
   }
 
-  const q = encodeURIComponent(
+  const queries = [
     `name = '${DRIVE_DATA_FILENAME}' and '${folderId}' in parents and trashed = false`,
-  );
-  const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime desc&pageSize=3`,
-    { headers: { Authorization: `Bearer ${token}` } },
-  );
-  if (res.status === 401) {
-    saveDriveSession(null);
-    return null;
+    `name = '${DRIVE_DATA_FILENAME}' and trashed = false`,
+  ];
+
+  for (const rawQ of queries) {
+    const q = encodeURIComponent(rawQ);
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=3`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    if (res.status === 401) {
+      saveDriveSession(null);
+      return null;
+    }
+    if (!res.ok) continue;
+    const data = (await res.json()) as { files?: { id: string; name: string }[] };
+    const foundId = data.files?.[0]?.id ?? null;
+    if (foundId) {
+      if (existing && existing.accessToken === token) {
+        saveDriveSession({ ...existing, dataFileId: foundId });
+      }
+      return foundId;
+    }
   }
-  if (!res.ok) return null;
-  const data = (await res.json()) as { files?: { id: string; name: string }[] };
-  const foundId = data.files?.[0]?.id ?? null;
-  if (foundId && existing && existing.accessToken === token) {
-    saveDriveSession({ ...existing, dataFileId: foundId });
-  }
-  return foundId;
+  return null;
 }
 
 export async function loadWorkspaceFromDrive(
@@ -489,7 +541,7 @@ export async function loadWorkspaceFromDrive(
 
   try {
     const folderId = await ensureStudyOSFolder(session.accessToken);
-    const fileId = await findDriveDataFile(session.accessToken, folderId);
+    const fileId = await findDriveDataFile(session.accessToken, folderId, true);
     if (!fileId) {
       return { ok: true, data: null, fileId: null };
     }
@@ -506,8 +558,14 @@ export async function loadWorkspaceFromDrive(
       return { ok: false, error: `Could not read workspace file (${res.status}).` };
     }
     const text = await res.text();
-    const raw = parseJSON(text);
-    const validated = validateAndMigrate(raw);
+    const parsed = parseJSON(text);
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        error: `Invalid Drive workspace JSON: ${parsed.error}`,
+      };
+    }
+    const validated = validateAndMigrate(parsed.value);
     if (!validated.ok || !validated.data) {
       return {
         ok: false,
@@ -534,6 +592,7 @@ export async function saveWorkspaceToDrive(
   const session = getDriveSession();
   if (!session) return { ok: false, error: 'Not connected' };
 
+  updateDriveSnapshot({ syncStatus: 'syncing', error: null });
   try {
     const folderId = await ensureStudyOSFolder(session.accessToken);
     const existingFileId = await findDriveDataFile(session.accessToken, folderId);
@@ -556,8 +615,15 @@ export async function saveWorkspaceToDrive(
         return { ok: false, error: 'Google Drive session expired.' };
       }
       if (!res.ok) {
-        return { ok: false, error: `Failed to update Drive backup (${res.status}).` };
+        const errMsg = `Failed to update Drive backup (${res.status}).`;
+        updateDriveSnapshot({ syncStatus: 'error', error: errMsg });
+        return { ok: false, error: errMsg };
       }
+      updateDriveSnapshot({
+        syncStatus: 'synced',
+        lastSyncedAt: new Date().toISOString(),
+        error: null,
+      });
       return { ok: true, fileId: existingFileId };
     }
 
@@ -586,18 +652,27 @@ export async function saveWorkspaceToDrive(
       return { ok: false, error: 'Google Drive session expired.' };
     }
     if (!res.ok) {
-      return { ok: false, error: `Failed to create Drive backup (${res.status}).` };
+      const errMsg = `Failed to create Drive backup (${res.status}).`;
+      updateDriveSnapshot({ syncStatus: 'error', error: errMsg });
+      return { ok: false, error: errMsg };
     }
     const created = (await res.json()) as { id: string };
     const latest = getDriveSession();
     if (latest && latest.accessToken === session.accessToken) {
       saveDriveSession({ ...latest, folderId, dataFileId: created.id });
     }
+    updateDriveSnapshot({
+      syncStatus: 'synced',
+      lastSyncedAt: new Date().toISOString(),
+      error: null,
+    });
     return { ok: true, fileId: created.id };
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Unable to save workspace to Google Drive.';
+    updateDriveSnapshot({ syncStatus: 'error', error: errMsg });
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Unable to save workspace to Google Drive.',
+      error: errMsg,
     };
   }
 }

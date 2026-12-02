@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Camera,
+  ChevronDown,
   Cloud,
   Download,
   ExternalLink,
@@ -182,6 +183,52 @@ function Toggle({
   );
 }
 
+function CollapsibleSectionCard({
+  title,
+  badge,
+  badgeToneClass = 'text-muted',
+  subtitle,
+  defaultOpen = false,
+  children,
+}: {
+  title: string;
+  badge?: string;
+  badgeToneClass?: string;
+  subtitle: string;
+  defaultOpen?: boolean;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+
+  return (
+    <Card>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-elevated/40"
+      >
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="section-title truncate">{title}</h3>
+            {badge && <span className={cn('chip text-[10px]', badgeToneClass)}>{badge}</span>}
+          </div>
+          <p className="mt-0.5 truncate text-xs text-muted">{subtitle}</p>
+        </div>
+        <ChevronDown
+          size={16}
+          className={cn(
+            'shrink-0 text-muted transition-transform duration-200',
+            open && 'rotate-180',
+          )}
+        />
+      </button>
+
+      {open && <div className="space-y-3 border-t border-line p-4">{children}</div>}
+    </Card>
+  );
+}
+
 function GoogleDriveSyncCard() {
   const data = useDataStore((st) => st.data);
   const applyDriveWorkspace = useDataStore((st) => st.applyDriveWorkspace);
@@ -222,7 +269,7 @@ function GoogleDriveSyncCard() {
         toast({
           kind: 'success',
           title: 'Backed up to Google Drive',
-          message: 'Saved productivity-data.json in "StudyOS Materials".',
+          message: 'Updated productivity-data.json in "StudyOS Materials".',
         });
       } else {
         toast({ kind: 'error', title: 'Drive backup failed', message: res.error });
@@ -266,91 +313,94 @@ function GoogleDriveSyncCard() {
   };
 
   return (
-    <Card>
-      <CardHeader
-        title="Google Drive Cloud (Workspace + Materials)"
-        subtitle="Store your StudyOS JSON backup and uploaded Materials in your own Google Drive across every device"
-      />
-      <div className="space-y-3 p-4">
-        {!session ? (
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs text-muted">
-              Sign in with Google to auto-sync <code className="rounded bg-elevated px-1 py-0.5 text-[11px]">productivity-data.json</code> and uploaded PDFs/slides to your private <span className="font-medium text-ink">StudyOS Materials</span> Drive folder.
-            </p>
+    <CollapsibleSectionCard
+      title="Google Drive Cloud (Workspace + Materials)"
+      badge={session ? 'Connected' : 'Not connected'}
+      badgeToneClass={session ? 'text-ok' : 'text-muted'}
+      subtitle={
+        session
+          ? `Syncing JSON & Materials to ${session.email || session.displayName || 'Google Drive'}`
+          : 'Click to connect Google Drive backup across devices'
+      }
+    >
+      {!session ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs text-muted">
+            Sign in with Google to auto-sync <code className="rounded bg-elevated px-1 py-0.5 text-[11px]">productivity-data.json</code> and uploaded PDFs/slides to your private <span className="font-medium text-ink">StudyOS Materials</span> Drive folder.
+          </p>
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void handleConnect()}
+            className="btn-primary btn-sm gap-2 shrink-0"
+          >
+            {busy === 'connect' ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : (
+              <GoogleMark size={15} />
+            )}
+            Continue with Google
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              {session.photoUrl ? (
+                <img
+                  src={session.photoUrl}
+                  alt={session.displayName || 'Google avatar'}
+                  referrerPolicy="no-referrer"
+                  className="h-9 w-9 rounded-full object-cover border border-line shrink-0"
+                />
+              ) : (
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent text-xs font-semibold text-white">
+                  {(session.displayName || session.email || 'G')[0].toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0">
+                <p className="truncate text-sm font-medium text-ink">
+                  {session.displayName || 'Google Account'}
+                </p>
+                {session.email && (
+                  <p className="truncate text-xs text-muted">{session.email}</p>
+                )}
+              </div>
+            </div>
+            <span className="chip text-ok shrink-0">Connected</span>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
+              className="btn-primary btn-sm gap-1.5"
               disabled={busy !== null}
-              onClick={() => void handleConnect()}
-              className="btn-primary btn-sm gap-2 shrink-0"
+              onClick={() => void handleBackupNow()}
             >
-              {busy === 'connect' ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : (
-                <GoogleMark size={15} />
-              )}
-              Continue with Google
+              {busy === 'backup' ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
+              Backup JSON now
+            </button>
+            <button
+              type="button"
+              className="btn-outline btn-sm gap-1.5"
+              disabled={busy !== null}
+              onClick={() => void handleRestore()}
+            >
+              {busy === 'restore' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+              Restore from Drive
+            </button>
+            <button
+              type="button"
+              className="btn-outline btn-sm gap-1.5 text-danger"
+              disabled={busy !== null}
+              onClick={handleDisconnect}
+            >
+              <Link2Off size={14} /> Disconnect
             </button>
           </div>
-        ) : (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                {session.photoUrl ? (
-                  <img
-                    src={session.photoUrl}
-                    alt={session.displayName || 'Google avatar'}
-                    referrerPolicy="no-referrer"
-                    className="h-9 w-9 rounded-full object-cover border border-line shrink-0"
-                  />
-                ) : (
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent text-xs font-semibold text-white">
-                    {(session.displayName || session.email || 'G')[0].toUpperCase()}
-                  </div>
-                )}
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium text-ink">
-                    {session.displayName || 'Google Account'}
-                  </p>
-                  {session.email && (
-                    <p className="truncate text-xs text-muted">{session.email}</p>
-                  )}
-                </div>
-              </div>
-              <span className="chip text-ok shrink-0">Connected</span>
-            </div>
-
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                className="btn-primary btn-sm gap-1.5"
-                disabled={busy !== null}
-                onClick={() => void handleBackupNow()}
-              >
-                {busy === 'backup' ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
-                Backup JSON now
-              </button>
-              <button
-                type="button"
-                className="btn-outline btn-sm gap-1.5"
-                disabled={busy !== null}
-                onClick={() => void handleRestore()}
-              >
-                {busy === 'restore' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                Restore from Drive
-              </button>
-              <button
-                type="button"
-                className="btn-outline btn-sm gap-1.5 text-danger"
-                disabled={busy !== null}
-                onClick={handleDisconnect}
-              >
-                <Link2Off size={14} /> Disconnect
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-    </Card>
+        </div>
+      )}
+    </CollapsibleSectionCard>
   );
 }
 
@@ -379,168 +429,179 @@ function CloudSyncCard() {
   };
 
   return (
-    <Card>
-      <CardHeader
-        title="Cloud sync (GitHub Gist)"
-        subtitle="Free automatic backup & multi-device sync using your own secret GitHub Gist"
-      />
-      <div className="space-y-3 p-4">
-        {!config ? (
-          <form onSubmit={(e) => void handleConnect(e)} className="space-y-3">
-            <div className="rounded-ctl border border-line bg-elevated/70 p-3 text-xs text-muted space-y-1.5">
-              <p className="font-medium text-ink">How to connect in 30 seconds (100% free):</p>
-              <ol className="list-decimal list-inside space-y-1">
-                <li>
-                  <a
-                    href="https://github.com/settings/tokens/new?scopes=gist&description=Study%20Schedule%20Sync"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
-                  >
-                    Generate a GitHub Token <ExternalLink size={11} />
-                  </a>{' '}
-                  (the <code className="rounded bg-surface px-1 py-0.5 text-[11px]">gist</code> scope is pre-selected).
-                </li>
-                <li>Paste the token below and click Connect — a private secret Gist is created automatically.</li>
-                <li>On another browser/device, paste the same token and it will find & restore your data automatically.</li>
-              </ol>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="block">
-                <span className="label">GitHub Personal Access Token</span>
-                <input
-                  type="password"
-                  className="input text-xs"
-                  placeholder="ghp_... or github_pat_..."
-                  value={tokenInput}
-                  onChange={(e) => setTokenInput(e.target.value)}
-                  autoComplete="off"
-                />
-              </label>
-              <label className="block">
-                <span className="label">Existing Gist ID (optional)</span>
-                <input
-                  type="text"
-                  className="input text-xs"
-                  placeholder="Leave blank to auto-detect or create"
-                  value={gistIdInput}
-                  onChange={(e) => setGistIdInput(e.target.value)}
-                />
-              </label>
-            </div>
-
-            {error && <p className="text-xs text-danger">{error}</p>}
-
-            <button
-              type="submit"
-              className="btn-primary btn-sm gap-1.5"
-              disabled={!tokenInput.trim() || status === 'syncing'}
-            >
-              {status === 'syncing' ? <Loader2 size={14} className="animate-spin" /> : <Cloud size={14} />}
-              Connect & Sync
-            </button>
-          </form>
-        ) : (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-2 text-sm">
-              <Cloud size={16} className="text-accent" />
-              <span className="font-medium text-ink">Secret Gist</span>
-              <code className="rounded bg-elevated px-1.5 py-0.5 text-[11px] text-muted">
-                {config.gistId.slice(0, 10)}…
-              </code>
-              <span
-                className={cn(
-                  'chip',
-                  status === 'synced' && 'text-ok',
-                  status === 'syncing' && 'text-accent',
-                  status === 'offline' && 'text-warn',
-                  status === 'error' && 'text-danger',
-                )}
-              >
-                {status === 'syncing'
-                  ? 'Syncing…'
-                  : status === 'offline'
-                    ? hasPendingPush
-                      ? 'Offline (queued)'
-                      : 'Offline'
-                    : hasPendingPush
-                      ? 'Queued…'
-                      : status === 'error'
-                        ? 'Sync error'
-                        : 'Synced'}
-              </span>
-              {config.lastSyncedAt && (
-                <span className="text-[11px] text-muted">
-                  last synced {new Date(config.lastSyncedAt).toLocaleTimeString()}
-                </span>
-              )}
-            </div>
-
-            {error && <p className="text-xs text-danger">{error}</p>}
-
-            <Toggle
-              checked={config.autoSync}
-              onChange={(v) => setAutoSync(v)}
-              title="Auto-sync automatically"
-              hint="Automatically pulls newer cloud data on startup and pushes local changes a few seconds after saving."
-            />
-
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                className="btn-primary btn-sm gap-1.5"
-                disabled={status === 'syncing'}
-                onClick={() => void syncNow('auto')}
-              >
-                {status === 'syncing' ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
-                Sync now
-              </button>
-              <button
-                type="button"
-                className="btn-outline btn-sm gap-1.5"
-                disabled={status === 'syncing'}
-                onClick={() => void syncNow('pull')}
-              >
-                <Download size={14} /> Pull from cloud
-              </button>
-              <button
-                type="button"
-                className="btn-outline btn-sm gap-1.5"
-                disabled={status === 'syncing'}
-                onClick={() => jsonInputRef.current?.click()}
-              >
-                <Upload size={14} /> Upload JSON to Gist
-              </button>
-              <input
-                ref={jsonInputRef}
-                type="file"
-                accept=".json,application/json"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = '';
-                  if (file) void uploadJsonFileToGist(file);
-                }}
-              />
-              {config.htmlUrl && (
+    <CollapsibleSectionCard
+      title="Cloud sync (GitHub Gist)"
+      badge={config ? (status === 'syncing' ? 'Syncing…' : 'Connected') : 'Optional'}
+      badgeToneClass={
+        !config
+          ? 'text-muted'
+          : status === 'synced'
+            ? 'text-ok'
+            : status === 'error'
+              ? 'text-danger'
+              : 'text-accent'
+      }
+      subtitle={
+        config
+          ? 'Free automatic backup & multi-device sync using your own secret GitHub Gist'
+          : 'Click to expand & connect an optional secret GitHub Gist'
+      }
+    >
+      {!config ? (
+        <form onSubmit={(e) => void handleConnect(e)} className="space-y-3">
+          <div className="rounded-ctl border border-line bg-elevated/70 p-3 text-xs text-muted space-y-1.5">
+            <p className="font-medium text-ink">How to connect in 30 seconds (100% free):</p>
+            <ol className="list-decimal list-inside space-y-1">
+              <li>
                 <a
-                  href={config.htmlUrl}
+                  href="https://github.com/settings/tokens/new?scopes=gist&description=Study%20Schedule%20Sync"
                   target="_blank"
                   rel="noreferrer"
-                  className="btn-outline btn-sm gap-1.5"
+                  className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
                 >
-                  <ExternalLink size={14} /> View Gist
-                </a>
-              )}
-              <button type="button" className="btn-outline btn-sm gap-1.5 text-danger" onClick={disconnect}>
-                <Link2Off size={14} /> Disconnect
-              </button>
-            </div>
+                  Generate a GitHub Token <ExternalLink size={11} />
+                </a>{' '}
+                (the <code className="rounded bg-surface px-1 py-0.5 text-[11px]">gist</code> scope is pre-selected).
+              </li>
+              <li>Paste the token below and click Connect — a private secret Gist is created automatically.</li>
+              <li>On another browser/device, paste the same token and it will find & restore your data automatically.</li>
+            </ol>
           </div>
-        )}
-      </div>
-    </Card>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="label">GitHub Personal Access Token</span>
+              <input
+                type="password"
+                className="input text-xs"
+                placeholder="ghp_... or github_pat_..."
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                autoComplete="off"
+              />
+            </label>
+            <label className="block">
+              <span className="label">Existing Gist ID (optional)</span>
+              <input
+                type="text"
+                className="input text-xs"
+                placeholder="Leave blank to auto-detect or create"
+                value={gistIdInput}
+                onChange={(e) => setGistIdInput(e.target.value)}
+              />
+            </label>
+          </div>
+
+          {error && <p className="text-xs text-danger">{error}</p>}
+
+          <button
+            type="submit"
+            className="btn-primary btn-sm gap-1.5"
+            disabled={!tokenInput.trim() || status === 'syncing'}
+          >
+            {status === 'syncing' ? <Loader2 size={14} className="animate-spin" /> : <Cloud size={14} />}
+            Connect & Sync
+          </button>
+        </form>
+      ) : (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <Cloud size={16} className="text-accent" />
+            <span className="font-medium text-ink">Secret Gist</span>
+            <code className="rounded bg-elevated px-1.5 py-0.5 text-[11px] text-muted">
+              {config.gistId.slice(0, 10)}…
+            </code>
+            <span
+              className={cn(
+                'chip',
+                status === 'synced' && 'text-ok',
+                status === 'syncing' && 'text-accent',
+                status === 'offline' && 'text-warn',
+                status === 'error' && 'text-danger',
+              )}
+            >
+              {status === 'syncing'
+                ? 'Syncing…'
+                : status === 'offline'
+                  ? hasPendingPush
+                    ? 'Offline (queued)'
+                    : 'Offline'
+                  : hasPendingPush
+                    ? 'Queued…'
+                    : status === 'error'
+                      ? 'Sync error'
+                      : 'Synced'}
+            </span>
+            {config.lastSyncedAt && (
+              <span className="text-[11px] text-muted">
+                last synced {new Date(config.lastSyncedAt).toLocaleTimeString()}
+              </span>
+            )}
+          </div>
+
+          {error && <p className="text-xs text-danger">{error}</p>}
+
+          <Toggle
+            checked={config.autoSync}
+            onChange={(v) => setAutoSync(v)}
+            title="Auto-sync automatically"
+            hint="Automatically pulls newer cloud data on startup and pushes local changes a few seconds after saving."
+          />
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className="btn-primary btn-sm gap-1.5"
+              disabled={status === 'syncing'}
+              onClick={() => void syncNow('auto')}
+            >
+              {status === 'syncing' ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+              Sync now
+            </button>
+            <button
+              type="button"
+              className="btn-outline btn-sm gap-1.5"
+              disabled={status === 'syncing'}
+              onClick={() => void syncNow('pull')}
+            >
+              <Download size={14} /> Pull from cloud
+            </button>
+            <button
+              type="button"
+              className="btn-outline btn-sm gap-1.5"
+              disabled={status === 'syncing'}
+              onClick={() => jsonInputRef.current?.click()}
+            >
+              <Upload size={14} /> Upload JSON to Gist
+            </button>
+            <input
+              ref={jsonInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (file) void uploadJsonFileToGist(file);
+              }}
+            />
+            {config.htmlUrl && (
+              <a
+                href={config.htmlUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="btn-outline btn-sm gap-1.5"
+              >
+                <ExternalLink size={14} /> View Gist
+              </a>
+            )}
+            <button type="button" className="btn-outline btn-sm gap-1.5 text-danger" onClick={disconnect}>
+              <Link2Off size={14} /> Disconnect
+            </button>
+          </div>
+        </div>
+      )}
+    </CollapsibleSectionCard>
   );
 }
 
@@ -559,80 +620,82 @@ function StorageCard() {
   const exportBackup = useDataStore((st) => st.exportBackup);
 
   return (
-    <Card>
-      <CardHeader
-        title="Your data file"
-        subtitle="Everything stays on this device. Nothing is uploaded anywhere."
-      />
-      <div className="space-y-3 p-4">
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <FileJson size={16} className="text-muted" />
-          {storageMode === 'file' ? (
-            <span className="text-ink">{fileName}</span>
-          ) : (
-            <span className="text-ink">Browser storage only</span>
-          )}
-          <span
-            className={cn(
-              'chip',
-              saveState === 'saved' && 'text-ok',
-              saveState === 'saving' && 'text-accent',
-              saveState === 'dirty' && 'text-warn',
-              (saveState === 'disconnected' || saveState === 'error') && 'text-danger',
-            )}
-          >
-            {saveState === 'saved'
-              ? 'Saved'
-              : saveState === 'saving'
-                ? 'Saving…'
-                : saveState === 'dirty'
-                  ? 'Unsaved changes'
-                  : saveState === 'disconnected'
-                    ? 'File disconnected'
-                    : saveState === 'error'
-                      ? 'Save failed'
-                      : 'Idle'}
-          </span>
-          {lastSavedAt && (
-            <span className="text-[11px] text-muted">last saved {new Date(lastSavedAt).toLocaleTimeString()}</span>
-          )}
-        </div>
-
-        {storageMode !== 'file' && (
-          <p className="rounded-ctl border border-line bg-elevated p-3 text-xs text-muted">
-            Your data is being kept in this browser. Connect a file on your computer so you own a copy you can back up
-            and move.
-          </p>
+    <CollapsibleSectionCard
+      title="Your data file"
+      badge={
+        saveState === 'saved'
+          ? 'Saved'
+          : saveState === 'saving'
+            ? 'Saving…'
+            : saveState === 'dirty'
+              ? 'Unsaved'
+              : saveState === 'disconnected'
+                ? 'Disconnected'
+                : 'Local'
+      }
+      badgeToneClass={
+        saveState === 'saved'
+          ? 'text-ok'
+          : saveState === 'saving'
+            ? 'text-accent'
+            : saveState === 'dirty'
+              ? 'text-warn'
+              : saveState === 'disconnected' || saveState === 'error'
+                ? 'text-danger'
+                : 'text-muted'
+      }
+      subtitle={
+        storageMode === 'file'
+          ? `Autosaving locally to ${fileName ?? 'your JSON file'}`
+          : 'Browser storage only — click to manage local JSON backups & imports'
+      }
+    >
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <FileJson size={16} className="text-muted" />
+        {storageMode === 'file' ? (
+          <span className="text-ink">{fileName}</span>
+        ) : (
+          <span className="text-ink">Browser storage only</span>
         )}
-        {saveError && <p className="text-xs text-danger">{saveError}</p>}
-
-        <div className="flex flex-wrap gap-2">
-          <button type="button" className="btn-primary btn-sm gap-1.5" onClick={() => void saveNow()}>
-            <Save size={14} /> Save now
-          </button>
-          {saveState === 'disconnected' && (
-            <button type="button" className="btn-outline btn-sm gap-1.5" onClick={() => void reconnectFile()}>
-              <RefreshCw size={14} /> Reconnect file
-            </button>
-          )}
-          <button type="button" className="btn-outline btn-sm gap-1.5" onClick={() => void saveAsFile()}>
-            <FolderOpen size={14} /> Save as…
-          </button>
-          <button type="button" className="btn-outline btn-sm gap-1.5" onClick={() => void connectNewFile()}>
-            <FileJson size={14} /> Create data file
-          </button>
-          <button type="button" className="btn-outline btn-sm gap-1.5" onClick={() => void openExistingFile()}>
-            <FolderOpen size={14} /> Open existing file
-          </button>
-          <button type="button" className="btn-outline btn-sm gap-1.5" onClick={exportBackup}>
-            <Download size={14} /> Export backup
-          </button>
-          <button type="button" className="btn-outline btn-sm gap-1.5" onClick={() => void importData()}>
-            <Upload size={14} /> Import from file
-          </button>
-        </div>
+        {lastSavedAt && (
+          <span className="text-[11px] text-muted">last saved {new Date(lastSavedAt).toLocaleTimeString()}</span>
+        )}
       </div>
-    </Card>
+
+      {storageMode !== 'file' && (
+        <p className="rounded-ctl border border-line bg-elevated p-3 text-xs text-muted">
+          Your data is being kept in this browser. Connect a file on your computer so you own a copy you can back up
+          and move.
+        </p>
+      )}
+      {saveError && <p className="text-xs text-danger">{saveError}</p>}
+
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn-primary btn-sm gap-1.5" onClick={() => void saveNow()}>
+          <Save size={14} /> Save now
+        </button>
+        {saveState === 'disconnected' && (
+          <button type="button" className="btn-outline btn-sm gap-1.5" onClick={() => void reconnectFile()}>
+            <RefreshCw size={14} /> Reconnect file
+          </button>
+        )}
+        <button type="button" className="btn-outline btn-sm gap-1.5" onClick={() => void saveAsFile()}>
+          <FolderOpen size={14} /> Save as…
+        </button>
+        <button type="button" className="btn-outline btn-sm gap-1.5" onClick={() => void connectNewFile()}>
+          <FileJson size={14} /> Create data file
+        </button>
+        <button type="button" className="btn-outline btn-sm gap-1.5" onClick={() => void openExistingFile()}>
+          <FolderOpen size={14} /> Open existing file
+        </button>
+        <button type="button" className="btn-outline btn-sm gap-1.5" onClick={exportBackup}>
+          <Download size={14} /> Export backup
+        </button>
+        <button type="button" className="btn-outline btn-sm gap-1.5" onClick={() => void importData()}>
+          <Upload size={14} /> Import from file
+        </button>
+      </div>
+    </CollapsibleSectionCard>
   );
 }
 
