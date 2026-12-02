@@ -26,6 +26,16 @@ import { useSyncStore } from '@/store/useSyncStore';
 import { useUiStore } from '@/store/useUiStore';
 import { useData } from '@/hooks/useMetrics';
 import { Card, CardHeader, PageHeader } from '@/components/ui/Primitives';
+import { GoogleMark } from '@/components/ui/GoogleMark';
+import {
+  connectGoogleDrive,
+  disconnectGoogleDrive,
+  getDriveSession,
+  isGoogleDriveConfigured,
+  loadWorkspaceFromDrive,
+  saveWorkspaceToDrive,
+  type DriveSession,
+} from '@/services/googleDrive';
 import { confirmAction } from '@/utils/confirm';
 import { toggleThemeWithTransition } from '@/utils/themeTransition';
 import { formatMinutes } from '@/utils/date';
@@ -45,6 +55,7 @@ export function Settings() {
     <div className="animate-fade-in space-y-4">
       <PageHeader title="Settings" subtitle="Your data, your defaults — all of it editable" />
       <StorageCard />
+      <GoogleDriveSyncCard />
       <CloudSyncCard />
       <ProfileCard />
 
@@ -168,6 +179,178 @@ function Toggle({
         {hint && <span className="mt-0.5 block text-[11px] text-muted">{hint}</span>}
       </span>
     </label>
+  );
+}
+
+function GoogleDriveSyncCard() {
+  const data = useDataStore((st) => st.data);
+  const applyDriveWorkspace = useDataStore((st) => st.applyDriveWorkspace);
+  const toast = useFeedbackStore((st) => st.toast);
+  const [session, setSession] = useState<DriveSession | null>(() => getDriveSession());
+  const [busy, setBusy] = useState<'connect' | 'backup' | 'restore' | null>(null);
+
+  if (!isGoogleDriveConfigured()) return null;
+
+  const handleConnect = async () => {
+    setBusy('connect');
+    try {
+      const next = await connectGoogleDrive({ prompt: 'select_account' });
+      setSession(next);
+      toast({
+        kind: 'success',
+        title: `Connected Google Drive`,
+        message: next.email || next.displayName || 'Workspace JSON and materials sync enabled.',
+      });
+    } catch (err) {
+      toast({
+        kind: 'error',
+        title: 'Google sign-in failed',
+        message: err instanceof Error ? err.message : 'Unable to connect Google Drive.',
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleBackupNow = async () => {
+    if (!data) return;
+    setBusy('backup');
+    try {
+      const res = await saveWorkspaceToDrive(data);
+      if (res.ok) {
+        setSession(getDriveSession());
+        toast({
+          kind: 'success',
+          title: 'Backed up to Google Drive',
+          message: 'Saved productivity-data.json in "StudyOS Materials".',
+        });
+      } else {
+        toast({ kind: 'error', title: 'Drive backup failed', message: res.error });
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRestore = async () => {
+    setBusy('restore');
+    try {
+      const res = await loadWorkspaceFromDrive(session ?? undefined);
+      if (!res.ok) {
+        toast({ kind: 'error', title: 'Drive restore failed', message: res.error });
+        return;
+      }
+      if (!res.data) {
+        toast({
+          kind: 'info',
+          title: 'No backup found yet',
+          message: 'Click "Backup JSON now" to create productivity-data.json on Drive.',
+        });
+        return;
+      }
+      await applyDriveWorkspace(res.data);
+      toast({
+        kind: 'success',
+        title: 'Restored from Google Drive',
+        message: 'Loaded your cloud workspace & materials.',
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDisconnect = () => {
+    disconnectGoogleDrive();
+    setSession(null);
+    toast({ kind: 'info', title: 'Google Drive disconnected' });
+  };
+
+  return (
+    <Card>
+      <CardHeader
+        title="Google Drive Cloud (Workspace + Materials)"
+        subtitle="Store your StudyOS JSON backup and uploaded Materials in your own Google Drive across every device"
+      />
+      <div className="space-y-3 p-4">
+        {!session ? (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-muted">
+              Sign in with Google to auto-sync <code className="rounded bg-elevated px-1 py-0.5 text-[11px]">productivity-data.json</code> and uploaded PDFs/slides to your private <span className="font-medium text-ink">StudyOS Materials</span> Drive folder.
+            </p>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleConnect()}
+              className="btn-primary btn-sm gap-2 shrink-0"
+            >
+              {busy === 'connect' ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <GoogleMark size={15} />
+              )}
+              Continue with Google
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                {session.photoUrl ? (
+                  <img
+                    src={session.photoUrl}
+                    alt={session.displayName || 'Google avatar'}
+                    referrerPolicy="no-referrer"
+                    className="h-9 w-9 rounded-full object-cover border border-line shrink-0"
+                  />
+                ) : (
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent text-xs font-semibold text-white">
+                    {(session.displayName || session.email || 'G')[0].toUpperCase()}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-medium text-ink">
+                    {session.displayName || 'Google Account'}
+                  </p>
+                  {session.email && (
+                    <p className="truncate text-xs text-muted">{session.email}</p>
+                  )}
+                </div>
+              </div>
+              <span className="chip text-ok shrink-0">Connected</span>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="btn-primary btn-sm gap-1.5"
+                disabled={busy !== null}
+                onClick={() => void handleBackupNow()}
+              >
+                {busy === 'backup' ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
+                Backup JSON now
+              </button>
+              <button
+                type="button"
+                className="btn-outline btn-sm gap-1.5"
+                disabled={busy !== null}
+                onClick={() => void handleRestore()}
+              >
+                {busy === 'restore' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                Restore from Drive
+              </button>
+              <button
+                type="button"
+                className="btn-outline btn-sm gap-1.5 text-danger"
+                disabled={busy !== null}
+                onClick={handleDisconnect}
+              >
+                <Link2Off size={14} /> Disconnect
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </Card>
   );
 }
 

@@ -478,6 +478,10 @@ export interface StudyMaterial {
   fileHandleKey?: string;
   fileName?: string;
   fileSize?: number;
+  cloudProvider?: 'gdrive';
+  driveFileId?: string;
+  driveWebViewLink?: string;
+  mimeType?: string;
   createdAt: ISOInstant;
   lastOpenedAt: ISOInstant | null;
 }

@@ -5,6 +5,7 @@ import { createDefaultData } from '@/data/defaults';
 import { runRollup, type RollupResult } from '@/services/rollup';
 import { todayISO } from '@/utils/date';
 import * as fs from '@/services/fileStorage';
+import { getDriveSession, saveWorkspaceToDrive, scheduleDriveWorkspaceSync } from '@/services/googleDrive';
 import { useFeedbackStore } from './useFeedbackStore';
 import { registerSyncDataBridge, useSyncStore } from './useSyncStore';
 
@@ -42,6 +43,8 @@ interface DataState {
   exportBackup: () => void;
   resetAllData: () => Promise<void>;
   continueLocalOnly: () => Promise<void>;
+  /** Restores a full workspace loaded from Google Drive and enters the app if onboarded. */
+  applyDriveWorkspace: (remote: AppData) => Promise<void>;
   /** Marks onboarding done and enters the app (booting/welcome → ready). */
   completeOnboarding: () => Promise<void>;
 }
@@ -199,6 +202,8 @@ export const useDataStore = create<DataState>((set, get) => {
           if (res.status === 'saved') {
             set({ saveState: 'saved', lastSavedAt: new Date().toISOString(), saveError: null });
             useSyncStore.getState().scheduleAutoPush();
+            scheduleDriveWorkspaceSync(() => get().data);
+            scheduleDriveWorkspaceSync(() => get().data);
           } else if (res.status === 'denied' || res.status === 'no-file') {
             set({ saveState: 'disconnected', saveError: res.message ?? null });
           } else {
@@ -216,6 +221,8 @@ export const useDataStore = create<DataState>((set, get) => {
         await fs.saveLocalMirror(data);
         set({ saveState: 'saved', lastSavedAt: new Date().toISOString(), saveError: null });
         useSyncStore.getState().scheduleAutoPush();
+        scheduleDriveWorkspaceSync(() => get().data);
+        scheduleDriveWorkspaceSync(() => get().data);
       });
 
       return savingChain;
@@ -353,12 +360,32 @@ export const useDataStore = create<DataState>((set, get) => {
       await get().saveNow();
     },
 
+    applyDriveWorkspace: async (remote) => {
+      if (remote.profile.onboarded) markSetupCompleted();
+      await fs.saveLocalMirror(remote);
+      if (get().storageMode === 'file' && fs.getHandle()) {
+        await fs.saveFile(remote);
+      }
+      set({
+        data: remote,
+        storageMode: get().storageMode ?? 'local',
+        bootPhase: remote.profile.onboarded ? 'ready' : 'welcome',
+        saveState: 'saved',
+        lastSavedAt: remote.lastUpdated,
+        saveError: null,
+      });
+    },
+
     completeOnboarding: async () => {
       // The onboarding wizard has already written profile.onboarded via mutate;
       // this flips the app out of the welcome gate and persists the result.
       markSetupCompleted();
       set({ bootPhase: 'ready' });
       await get().saveNow();
+      const latest = get().data;
+      if (latest && getDriveSession()) {
+        void saveWorkspaceToDrive(latest);
+      }
     },
   };
 });

@@ -1,5 +1,6 @@
 import {
   Check,
+  Cloud,
   Copy,
   Download,
   ExternalLink,
@@ -13,6 +14,7 @@ import {
   openFileHandleInBrowser,
   type FSFileHandle,
 } from '@/services/fileStorage';
+import { openDriveFile } from '@/services/googleDrive';
 import {
   classifyFileExtension,
   formatFileSize,
@@ -27,6 +29,8 @@ export interface OpenWithTarget {
   fileSize?: number;
   handle?: FSFileHandle | null;
   fullPath?: string | null;
+  driveFileId?: string | null;
+  driveWebViewLink?: string | null;
 }
 
 export function OpenWithModal({
@@ -76,6 +80,41 @@ export function OpenWithModal({
     }
 
     if (!target.handle) {
+      if (target.driveFileId) {
+        setBusyId(app.id);
+        try {
+          await openDriveFile(
+            {
+              driveFileId: target.driveFileId,
+              driveWebViewLink: target.driveWebViewLink || undefined,
+              fileName: target.fileName,
+            },
+            app.action === 'browser' ? 'web' : 'download',
+          );
+          toast({
+            kind: 'success',
+            title:
+              app.action === 'browser'
+                ? 'Opened in Google Drive'
+                : `Ready for ${app.name}`,
+            message:
+              app.action === 'browser'
+                ? 'Opened cloud file in a new browser tab.'
+                : `Click "Open file" in your download bar to launch ${app.name}.`,
+          });
+          onClose();
+        } catch (err) {
+          toast({
+            kind: 'error',
+            title: 'Google Drive access failed',
+            message: err instanceof Error ? err.message : 'Could not fetch cloud file.',
+          });
+        } finally {
+          setBusyId(null);
+        }
+        return;
+      }
+
       if (target.fullPath) {
         await handleCopyPath();
       } else {
@@ -161,6 +200,50 @@ export function OpenWithModal({
           </div>
         </div>
 
+        {(target.driveFileId || target.driveWebViewLink) && (
+          <button
+            type="button"
+            disabled={busyId === 'gdrive-cloud'}
+            onClick={async () => {
+              setBusyId('gdrive-cloud');
+              try {
+                await openDriveFile(
+                  {
+                    driveFileId: target.driveFileId || '',
+                    driveWebViewLink: target.driveWebViewLink || undefined,
+                    fileName: target.fileName,
+                  },
+                  'web',
+                );
+                onClose();
+              } finally {
+                setBusyId(null);
+              }
+            }}
+            className="flex w-full items-center justify-between gap-3 rounded-lg border border-sky-500/40 bg-sky-500/10 p-3 text-left transition-colors hover:bg-sky-500/20"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-sky-500 text-white">
+                <Cloud size={16} />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-ink">
+                    Open in Google Drive (Cloud)
+                  </span>
+                  <span className="rounded-full bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-400">
+                    Any Device
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-muted">
+                  Preview or edit slides/docs directly in Google Drive from any device
+                </p>
+              </div>
+            </div>
+            <ExternalLink size={14} className="shrink-0 text-sky-400" />
+          </button>
+        )}
+
         {/* Suggested apps */}
         <div className="space-y-2">
           <p className="label">Suggested Apps</p>
@@ -172,7 +255,7 @@ export function OpenWithModal({
                   ? Globe
                   : app.action === 'web-viewer'
                     ? ExternalLink
-                    : target.handle
+                    : target.handle || target.driveFileId
                       ? Download
                       : Monitor;
               return (

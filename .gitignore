@@ -7,3 +7,8 @@ dist/
 .DS_Store
 Thumbs.db
 .agents
+
+# Local environment variables (never commit)
+.env
+.env.local
+.env.*.local

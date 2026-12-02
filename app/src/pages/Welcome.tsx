@@ -11,13 +11,23 @@ import {
   GraduationCap,
   HardDrive,
   Loader2,
+  ShieldCheck,
   Sparkles,
   Target,
   User,
 } from 'lucide-react';
+import { GoogleMark } from '@/components/ui/GoogleMark';
 import { useDataStore } from '@/store/useDataStore';
 import { useSyncStore } from '@/store/useSyncStore';
+import { useFeedbackStore } from '@/store/useFeedbackStore';
 import { isFileSystemAccessSupported } from '@/services/fileStorage';
+import {
+  connectGoogleDrive,
+  getDriveSession,
+  isGoogleDriveConfigured,
+  loadWorkspaceFromDrive,
+  type DriveSession,
+} from '@/services/googleDrive';
 import { buildSeedSubjects } from '@/data/subjects';
 import { buildSeedSemester } from '@/data/timetable';
 import { cn } from '@/utils/misc';
@@ -32,14 +42,19 @@ export function Welcome() {
   const connectNewFile = useDataStore((s) => s.connectNewFile);
   const openExistingFile = useDataStore((s) => s.openExistingFile);
   const continueLocalOnly = useDataStore((s) => s.continueLocalOnly);
+  const applyDriveWorkspace = useDataStore((s) => s.applyDriveWorkspace);
   const completeOnboarding = useDataStore((s) => s.completeOnboarding);
 
   const syncConfig = useSyncStore((s) => s.config);
   const syncStatus = useSyncStore((s) => s.status);
   const syncError = useSyncStore((s) => s.error);
   const connectGist = useSyncStore((s) => s.connect);
+  const toast = useFeedbackStore((s) => s.toast);
 
   const [step, setStep] = useState(0);
+  const [driveSession, setDriveSession] = useState<DriveSession | null>(() => getDriveSession());
+  const [driveBusy, setDriveBusy] = useState(false);
+  const [driveError, setDriveError] = useState<string | null>(null);
   const [showGistBox, setShowGistBox] = useState(false);
   const [gistToken, setGistToken] = useState('');
   const [gistId, setGistId] = useState('');
@@ -57,13 +72,87 @@ export function Welcome() {
 
   if (!data) return null;
 
-  const next = () => setStep((s) => Math.min(STEPS.length - 1, s + 1));
-  const back = () => setStep((s) => Math.max(0, s - 1));
+  const visibleSteps: readonly number[] = driveSession
+    ? [0, 3, 4, 5, 6, 7]
+    : [0, 1, 2, 3, 4, 5, 6, 7];
+  const currentVisibleIndex = Math.max(0, visibleSteps.indexOf(step));
+
+  const next = () => {
+    const idx = visibleSteps.indexOf(step);
+    if (idx >= 0 && idx < visibleSteps.length - 1) {
+      setStep(visibleSteps[idx + 1]);
+    } else {
+      setStep((s) => Math.min(STEPS.length - 1, s + 1));
+    }
+  };
+  const back = () => {
+    const idx = visibleSteps.indexOf(step);
+    if (idx > 0) {
+      setStep(visibleSteps[idx - 1]);
+    } else {
+      setStep((s) => Math.max(0, s - 1));
+    }
+  };
+
+  const handleConnectGoogleDrive = async () => {
+    setDriveBusy(true);
+    setDriveError(null);
+    try {
+      const session = await connectGoogleDrive({ prompt: 'select_account' });
+      setDriveSession(session);
+      if (!name.trim() && session.displayName) {
+        setName(session.displayName);
+      }
+
+      const loaded = await loadWorkspaceFromDrive(session);
+      if (loaded.ok && loaded.data && loaded.data.profile.onboarded) {
+        const restored =
+          session.photoUrl && !loaded.data.profile.avatar
+            ? {
+                ...loaded.data,
+                profile: {
+                  ...loaded.data.profile,
+                  avatar: session.photoUrl,
+                  name: loaded.data.profile.name || session.displayName || 'Student',
+                },
+              }
+            : loaded.data;
+        await applyDriveWorkspace(restored);
+        toast({
+          kind: 'success',
+          title: `Welcome back, ${restored.profile.name}`,
+          message: `Synced workspace & materials for ${session.email || 'your Google account'}.`,
+        });
+        return;
+      }
+
+      if (!storageMode) {
+        await continueLocalOnly();
+      }
+      toast({
+        kind: 'success',
+        title: `Signed in as ${session.displayName || session.email || 'Google user'}`,
+        message: 'Your study data and uploaded materials will auto-save to "StudyOS Materials".',
+      });
+      if (step <= 2) {
+        setStep(3);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
+      setDriveError(msg);
+      toast({ kind: 'error', title: 'Google Drive sign-in failed', message: msg });
+    } finally {
+      setDriveBusy(false);
+    }
+  };
 
   const finish = async () => {
     mutate(
       (d) => {
-        d.profile.name = name.trim() || 'Vikash';
+        d.profile.name = name.trim() || driveSession?.displayName || 'Vikash';
+        if (driveSession?.photoUrl && !d.profile.avatar) {
+          d.profile.avatar = driveSession.photoUrl;
+        }
         d.profile.onboarded = true;
         d.settings.wakeTime = wake;
         d.settings.sleepTime = sleep;
@@ -100,14 +189,18 @@ export function Welcome() {
     <div className="flex min-h-full items-center justify-center bg-bg p-4">
       <div className="card w-full max-w-xl overflow-hidden">
         <div className="flex items-center gap-1.5 border-b border-line px-5 py-3">
-          {STEPS.map((s, i) => (
+          {visibleSteps.map((stepIdx, pos) => (
             <div
-              key={s}
+              key={STEPS[stepIdx]}
               className={cn(
                 'h-1 flex-1 rounded-full transition-colors',
-                i < step ? 'bg-accent' : i === step ? 'bg-accent/60' : 'bg-line',
+                pos < currentVisibleIndex
+                  ? 'bg-accent'
+                  : pos === currentVisibleIndex
+                    ? 'bg-accent/60'
+                    : 'bg-line',
               )}
-              title={s}
+              title={STEPS[stepIdx]}
             />
           ))}
         </div>
@@ -116,32 +209,133 @@ export function Welcome() {
           {step === 0 && (
             <Step
               icon={<Sparkles size={22} />}
-              title="Your productivity OS"
-              blurb="A private study and productivity workspace that runs entirely on your computer. Nothing is uploaded anywhere — no accounts, no servers, no tracking."
+              title="Welcome to StudyOS"
+              blurb="Your fast, private study OS. Sign in with Google once to sync your schedule, JSON workspace, and study materials across every device."
             >
-              <ul className="mt-4 space-y-2 text-sm text-muted">
+              {isGoogleDriveConfigured() && (
+                <div className="mt-5 rounded-card border border-line bg-elevated/60 p-4 space-y-3">
+                  {driveSession ? (
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        {driveSession.photoUrl ? (
+                          <img
+                            src={driveSession.photoUrl}
+                            alt={driveSession.displayName || 'Google avatar'}
+                            referrerPolicy="no-referrer"
+                            className="h-10 w-10 rounded-full object-cover border border-line shrink-0"
+                          />
+                        ) : (
+                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent text-sm font-semibold text-white">
+                            {(driveSession.displayName || driveSession.email || 'G')[0].toUpperCase()}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-sm font-semibold text-ink">
+                              {driveSession.displayName || 'Google Account'}
+                            </span>
+                            <span className="rounded-full bg-ok/15 px-2 py-0.5 text-[10px] font-semibold text-ok">
+                              Connected
+                            </span>
+                          </div>
+                          {driveSession.email && (
+                            <p className="truncate text-xs text-muted">{driveSession.email}</p>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={driveBusy}
+                        onClick={() => void handleConnectGoogleDrive()}
+                        className="btn-outline btn-xs shrink-0"
+                      >
+                        Switch
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={driveBusy}
+                      onClick={() => void handleConnectGoogleDrive()}
+                      className="flex w-full items-center justify-center gap-2.5 rounded-ctl border border-line bg-surface px-4 py-2.5 text-sm font-semibold text-ink shadow-sm transition-colors hover:border-accent/50 hover:bg-bg disabled:opacity-60"
+                    >
+                      {driveBusy ? (
+                        <Loader2 size={17} className="animate-spin text-accent" />
+                      ) : (
+                        <GoogleMark size={18} />
+                      )}
+                      <span>{driveBusy ? 'Connecting Google Drive...' : 'Continue with Google'}</span>
+                    </button>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[11px] text-muted">
+                    <span className="inline-flex items-center gap-1">
+                      <Check size={12} className="text-ok" /> Auto-fills name &amp; photo
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <Check size={12} className="text-ok" /> Syncs JSON + Materials
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <ShieldCheck size={12} className="text-sky-500" /> App folder only
+                    </span>
+                  </div>
+
+                  {driveError && <p className="text-center text-xs text-danger">{driveError}</p>}
+
+                  <p className="text-center text-[10px] text-muted pt-0.5">
+                    By signing in, you agree to our{' '}
+                    <a
+                      href="/privacy/"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline hover:text-ink"
+                    >
+                      Privacy Policy
+                    </a>{' '}
+                    &amp;{' '}
+                    <a
+                      href="/terms/"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline hover:text-ink"
+                    >
+                      Terms of Service
+                    </a>
+                    .
+                  </p>
+                </div>
+              )}
+
+              <ul className="mt-4 space-y-1.5 text-xs text-muted">
                 {[
-                  'Plan your day around your real class timetable',
-                  'Track study, coding, habits and sleep',
-                  'Earn XP, levels and streaks for real progress',
-                  'See where your 24 hours actually go',
+                  'Plan your semester around your real class timetable',
+                  'Track study, coding, habits, exams & 24h allocation',
+                  'Open PDFs, slides & study folders across devices',
                 ].map((t) => (
                   <li key={t} className="flex items-start gap-2">
-                    <Check size={16} className="mt-0.5 shrink-0 text-ok" />
+                    <Check size={14} className="mt-0.5 shrink-0 text-ok" />
                     {t}
                   </li>
                 ))}
               </ul>
-              <div className="mt-5 border-t border-line pt-4">
+
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3.5 text-xs">
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-accent hover:underline"
+                  className="inline-flex items-center gap-1.5 text-muted hover:text-ink transition-colors"
+                  onClick={() => setStep(1)}
+                >
+                  <HardDrive size={13} /> Continue offline (local JSON file)
+                </button>
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1.5 font-medium text-accent hover:underline"
                   onClick={() => {
                     setShowGistBox(true);
                     setStep(1);
                   }}
                 >
-                  <Cloud size={14} /> Returning user? Restore from GitHub Gist <ArrowRight size={12} />
+                  <Cloud size={13} /> Restore from GitHub Gist <ArrowRight size={11} />
                 </button>
               </div>
             </Step>
@@ -154,6 +348,35 @@ export function Welcome() {
               blurb="Rely completely on GitHub Gist cloud sync, use a local JSON file on your computer, or use both — skip whichever you don't need."
             >
               <div className="mt-4 space-y-2">
+                {isGoogleDriveConfigured() && (
+                  <button
+                    type="button"
+                    disabled={driveBusy}
+                    className={cn(
+                      'btn-outline w-full justify-start gap-3 py-3',
+                      driveSession && 'border-ok/60 bg-ok/10',
+                    )}
+                    onClick={() => void handleConnectGoogleDrive()}
+                  >
+                    {driveBusy ? (
+                      <Loader2 size={18} className="animate-spin text-accent shrink-0" />
+                    ) : (
+                      <GoogleMark size={18} />
+                    )}
+                    <span className="text-left flex-1">
+                      <span className="block text-sm font-medium text-ink">
+                        {driveSession
+                          ? `Google Drive connected (${driveSession.email || 'Active'})`
+                          : 'Sign in with Google Drive (Recommended)'}
+                      </span>
+                      <span className="block text-xs text-muted">
+                        Auto-backs up your JSON workspace &amp; stores uploaded Materials in &ldquo;StudyOS Materials&rdquo;
+                      </span>
+                    </span>
+                    {driveSession && <Check size={16} className="text-ok shrink-0" />}
+                  </button>
+                )}
+
                 <button
                   type="button"
                   className={cn(
@@ -385,13 +608,18 @@ export function Welcome() {
         </div>
 
         <div className="flex items-center justify-between border-t border-line bg-elevated/50 px-5 py-3">
-          <button type="button" className="btn-ghost btn-sm gap-1.5" onClick={back} disabled={step === 0}>
+          <button
+            type="button"
+            className="btn-ghost btn-sm gap-1.5"
+            onClick={back}
+            disabled={currentVisibleIndex === 0}
+          >
             <ArrowLeft size={15} /> Back
           </button>
           <span className="text-xs text-muted">
-            Step {step + 1} of {STEPS.length}
+            Step {currentVisibleIndex + 1} of {visibleSteps.length}
           </span>
-          {step < STEPS.length - 1 ? (
+          {currentVisibleIndex < visibleSteps.length - 1 ? (
             <button type="button" className="btn-primary btn-sm gap-1.5" onClick={next}>
               Next <ArrowRight size={15} />
             </button>

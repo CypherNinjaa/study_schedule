@@ -1,5 +1,7 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
+  Check,
+  Cloud,
   Copy,
   Download,
   Edit2,
@@ -12,6 +14,8 @@ import {
   Image as ImageIcon,
   LayoutList,
   Link as LinkIcon,
+  Loader2,
+  LogOut,
   Music,
   Plus,
   Search,
@@ -24,6 +28,7 @@ import { addMaterial, deleteMaterial, recordMaterialOpened, updateMaterial } fro
 import { useData } from '@/hooks/useMetrics';
 import { useFeedbackStore } from '@/store/useFeedbackStore';
 import { Card, PageHeader, StatCard } from '@/components/ui/Primitives';
+import { GoogleMark } from '@/components/ui/GoogleMark';
 import { Modal } from '@/components/ui/Modal';
 import { FolderExplorer } from '@/components/materials/FolderExplorer';
 import { OpenWithModal, type OpenWithTarget } from '@/components/materials/OpenWithModal';
@@ -48,6 +53,15 @@ import {
   joinLocalPath,
   stripFileExtension,
 } from '@/services/materialUtils';
+import {
+  connectGoogleDrive,
+  disconnectGoogleDrive,
+  getDriveSession,
+  isGoogleDriveConfigured,
+  openDriveFile,
+  uploadFileToDrive,
+  type DriveSession,
+} from '@/services/googleDrive';
 
 const TYPE_CONFIG: Record<MaterialType, { label: string; icon: typeof FileText; color: string }> = {
   pdf: { label: 'PDF Document', icon: FileText, color: '#ef4444' },
@@ -80,6 +94,35 @@ export function Materials() {
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [selectedMaterialId, setSelectedMaterialId] = useState<string | null>(null);
   const [openWithTarget, setOpenWithTarget] = useState<OpenWithTarget | null>(null);
+  const [driveSession, setDriveSession] = useState<DriveSession | null>(() => getDriveSession());
+  const [driveConnecting, setDriveConnecting] = useState(false);
+
+  const handleToggleDrive = async () => {
+    if (driveSession) {
+      disconnectGoogleDrive();
+      setDriveSession(null);
+      toast({ kind: 'info', title: 'Google Drive disconnected' });
+      return;
+    }
+    setDriveConnecting(true);
+    try {
+      const session = await connectGoogleDrive({ prompt: 'select_account' });
+      setDriveSession(session);
+      toast({
+        kind: 'success',
+        title: 'Google Drive connected',
+        message: session.email || 'Ready to upload & access materials across devices.',
+      });
+    } catch (err) {
+      toast({
+        kind: 'error',
+        title: 'Google Drive sign-in failed',
+        message: err instanceof Error ? err.message : 'Unable to connect.',
+      });
+    } finally {
+      setDriveConnecting(false);
+    }
+  };
 
   const activeFolder = useMemo(
     () => materials.find((m) => m.id === activeFolderId) ?? null,
@@ -112,6 +155,31 @@ export function Materials() {
 
     if (m.type === 'link' && m.url) {
       window.open(m.url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+
+    if (m.driveFileId) {
+      const targetName = m.fileName || m.title;
+      const cls = classifyFileExtension(targetName);
+      if (cls.defaultAction === 'browser') {
+        await openDriveFile(
+          {
+            driveFileId: m.driveFileId,
+            driveWebViewLink: m.driveWebViewLink,
+            fileName: targetName,
+          },
+          'web',
+        );
+        return;
+      }
+      setOpenWithTarget({
+        fileName: targetName,
+        fileSize: m.fileSize,
+        handle: null,
+        fullPath: m.filePath || null,
+        driveFileId: m.driveFileId,
+        driveWebViewLink: m.driveWebViewLink || null,
+      });
       return;
     }
 
@@ -262,13 +330,42 @@ export function Materials() {
             : `${materials.length} resources across your subjects`
         }
         action={
-          <button
-            type="button"
-            className="btn-primary btn-sm gap-1.5"
-            onClick={() => setCreating(true)}
-          >
-            <Plus size={15} /> Add material
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {isGoogleDriveConfigured() && (
+              <button
+                type="button"
+                disabled={driveConnecting}
+                onClick={() => void handleToggleDrive()}
+                className={cn(
+                  'btn-outline btn-sm gap-1.5',
+                  driveSession && 'border-sky-500/40 bg-sky-500/10 text-sky-400',
+                )}
+                title={
+                  driveSession
+                    ? `Signed in as ${driveSession.email || 'Google Drive'} — click to disconnect`
+                    : 'Connect Google Drive to sync materials across devices'
+                }
+              >
+                {driveConnecting ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : driveSession ? (
+                  <LogOut size={13} />
+                ) : (
+                  <GoogleMark size={14} />
+                )}
+                {driveSession
+                  ? `Drive: ${driveSession.email?.split('@')[0] || 'Connected'}`
+                  : 'Connect Google Drive'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-primary btn-sm gap-1.5"
+              onClick={() => setCreating(true)}
+            >
+              <Plus size={15} /> Add material
+            </button>
+          </div>
         }
       />
 
@@ -446,6 +543,7 @@ export function Materials() {
       {(creating || editing) && (
         <MaterialDialog
           material={editing}
+          onDriveConnected={(session) => setDriveSession(session)}
           onClose={() => {
             setCreating(false);
             setEditing(null);
@@ -560,6 +658,11 @@ function MaterialGridCard({
             </span>
           )}
           <span className="chip text-[10px]">{getMaterialBadgeLabel(m)}</span>
+          {(m.cloudProvider === 'gdrive' || m.driveFileId) && (
+            <span className="chip text-[10px] border-sky-500/30 bg-sky-500/10 text-sky-400 gap-1">
+              <Cloud size={10} /> Google Drive
+            </span>
+          )}
           {m.fileSize && m.fileSize > 0 && (
             <span className="chip text-[10px] tabular">{formatFileSize(m.fileSize)}</span>
           )}
@@ -669,6 +772,11 @@ function MaterialListRow({
           </div>
           <div className="flex flex-wrap items-center gap-x-3 text-[11px] text-muted">
             <span>{getMaterialBadgeLabel(m)}</span>
+            {(m.cloudProvider === 'gdrive' || m.driveFileId) && (
+              <span className="inline-flex items-center gap-1 text-sky-400">
+                <Cloud size={11} /> Google Drive
+              </span>
+            )}
             {m.fileSize && <span>{formatFileSize(m.fileSize)}</span>}
             {m.tags && m.tags.length > 0 && (
               <span>{m.tags.map((t) => `#${t}`).join(' ')}</span>
@@ -719,10 +827,11 @@ function MaterialListRow({
    Add / Edit Material Modal
 ------------------------------------------------------------------ */
 
-type ResourceInputMode = 'folder' | 'file' | 'link' | 'path';
+type ResourceInputMode = 'gdrive' | 'folder' | 'file' | 'link' | 'path';
 
 function inferInitialMode(material: StudyMaterial | null): ResourceInputMode {
-  if (!material) return 'folder';
+  if (!material) return isGoogleDriveConfigured() ? 'gdrive' : 'folder';
+  if (material.cloudProvider === 'gdrive' || material.driveFileId) return 'gdrive';
   if (material.url) return 'link';
   if (material.type === 'folder') {
     return material.fileHandleKey ? 'folder' : 'path';
@@ -734,19 +843,22 @@ function inferInitialMode(material: StudyMaterial | null): ResourceInputMode {
 
 function MaterialDialog({
   material,
+  onDriveConnected,
   onClose,
 }: {
   material: StudyMaterial | null;
+  onDriveConnected?: (session: DriveSession | null) => void;
   onClose: () => void;
 }) {
   const data = useData();
   const toast = useFeedbackStore((s) => s.toast);
+  const driveFileInputRef = useRef<HTMLInputElement>(null);
 
   const [inputMode, setInputMode] = useState<ResourceInputMode>(() => inferInitialMode(material));
 
   const [title, setTitle] = useState(material?.title ?? '');
   const [description, setDescription] = useState(material?.description ?? '');
-  const [type, setType] = useState<MaterialType>(material?.type ?? 'folder');
+  const [type, setType] = useState<MaterialType>(material?.type ?? 'pdf');
   const [subjectId, setSubjectId] = useState(material?.subjectId ?? '');
   const [tagsStr, setTagsStr] = useState((material?.tags ?? []).join(', '));
   const [url, setUrl] = useState(material?.url ?? '');
@@ -756,6 +868,46 @@ function MaterialDialog({
   const [fileHandleKey, setFileHandleKey] = useState<string | undefined>(
     material?.fileHandleKey,
   );
+  const [driveFileId, setDriveFileId] = useState<string | undefined>(material?.driveFileId);
+  const [driveWebViewLink, setDriveWebViewLink] = useState<string | undefined>(
+    material?.driveWebViewLink,
+  );
+  const [mimeType, setMimeType] = useState<string | undefined>(material?.mimeType);
+  const [driveUploading, setDriveUploading] = useState(false);
+  const [driveProgress, setDriveProgress] = useState(0);
+
+  const handleUploadToDrive = async (file: File | undefined) => {
+    if (!file) return;
+    setDriveUploading(true);
+    setDriveProgress(5);
+    try {
+      const uploaded = await uploadFileToDrive(file, {
+        onProgress: (pct) => setDriveProgress(pct),
+      });
+      onDriveConnected?.(getDriveSession());
+      const cls = classifyFileExtension(uploaded.name);
+      setDriveFileId(uploaded.id);
+      setDriveWebViewLink(uploaded.webViewLink);
+      setMimeType(uploaded.mimeType);
+      setFileName(uploaded.name);
+      setFileSize(uploaded.size ?? file.size);
+      setType(cls.materialType);
+      if (!title) setTitle(stripFileExtension(uploaded.name) || uploaded.name);
+      toast({
+        kind: 'success',
+        title: 'Uploaded to Google Drive',
+        message: `Saved in "StudyOS Materials" (${formatFileSize(uploaded.size ?? file.size)})`,
+      });
+    } catch (err) {
+      toast({
+        kind: 'error',
+        title: 'Google Drive upload failed',
+        message: err instanceof Error ? err.message : 'Unable to upload file.',
+      });
+    } finally {
+      setDriveUploading(false);
+    }
+  };
 
   const handlePickLocalFolder = async () => {
     const dir = await pickMaterialDirectory();
@@ -830,7 +982,13 @@ function MaterialDialog({
       fileHandleKey:
         inputMode === 'file' || inputMode === 'folder' ? fileHandleKey : undefined,
       fileName: fileName || undefined,
-      fileSize: inputMode === 'file' ? fileSize || undefined : undefined,
+      fileSize:
+        inputMode === 'file' || inputMode === 'gdrive' ? fileSize || undefined : undefined,
+      cloudProvider:
+        inputMode === 'gdrive' && driveFileId ? ('gdrive' as const) : undefined,
+      driveFileId: inputMode === 'gdrive' ? driveFileId : undefined,
+      driveWebViewLink: inputMode === 'gdrive' ? driveWebViewLink : undefined,
+      mimeType: inputMode === 'gdrive' ? mimeType : undefined,
     };
 
     if (material) {
@@ -849,7 +1007,22 @@ function MaterialDialog({
         {/* Source tab selector */}
         <div>
           <span className="label">Resource Type</span>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-ctl border border-line bg-surface p-1 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 rounded-ctl border border-line bg-surface p-1 text-xs">
+            <button
+              type="button"
+              className={cn(
+                'rounded py-1.5 text-center font-medium transition-colors',
+                inputMode === 'gdrive'
+                  ? 'bg-accent text-white shadow-sm'
+                  : 'text-muted hover:text-ink',
+              )}
+              onClick={() => {
+                setInputMode('gdrive');
+                if (type === 'folder' || type === 'link') setType('pdf');
+              }}
+            >
+              Google Drive
+            </button>
             <button
               type="button"
               className={cn(
@@ -914,6 +1087,74 @@ function MaterialDialog({
         </div>
 
         {/* Dynamic Source Input */}
+        {inputMode === 'gdrive' && (
+          <div className="space-y-2.5 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3">
+            <input
+              ref={driveFileInputRef}
+              type="file"
+              className="hidden"
+              onChange={(e) => {
+                const picked = e.target.files?.[0];
+                void handleUploadToDrive(picked);
+                e.target.value = '';
+              }}
+            />
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-ink">
+                <Cloud size={14} className="text-sky-400" /> Upload to Google Drive
+              </span>
+              <button
+                type="button"
+                disabled={driveUploading || !isGoogleDriveConfigured()}
+                className="btn-outline btn-xs gap-1.5 text-sky-400 border-sky-500/40"
+                onClick={() => driveFileInputRef.current?.click()}
+              >
+                {driveUploading ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <Upload size={13} />
+                )}
+                {driveFileId ? 'Replace file' : 'Choose & upload'}
+              </button>
+            </div>
+
+            {driveUploading && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-muted">
+                  <span>Uploading to &ldquo;StudyOS Materials&rdquo;...</span>
+                  <span className="tabular">{driveProgress}%</span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-elevated">
+                  <div
+                    className="h-full bg-sky-500 transition-all"
+                    style={{ width: `${driveProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {driveFileId && !driveUploading ? (
+              <div className="flex items-center justify-between gap-2 rounded border border-ok/30 bg-ok/10 px-2.5 py-1.5 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Check size={14} className="text-ok shrink-0" />
+                  <span className="truncate font-mono text-ink">{fileName}</span>
+                </div>
+                {fileSize && (
+                  <span className="shrink-0 text-[11px] text-muted tabular">
+                    {formatFileSize(fileSize)}
+                  </span>
+                )}
+              </div>
+            ) : !driveUploading ? (
+              <p className="text-[11px] text-muted">
+                {isGoogleDriveConfigured()
+                  ? 'Uploads PDFs, PowerPoint decks, Word docs, images, or videos to your "StudyOS Materials" Drive folder so any device can access them.'
+                  : 'Add VITE_GOOGLE_CLIENT_ID in .env.local or GitHub Secrets to enable Google Drive uploads.'}
+              </p>
+            ) : null}
+          </div>
+        )}
+
         {inputMode === 'folder' && (
           <div className="space-y-3 rounded-lg border border-line bg-surface/50 p-3">
             <div className="flex items-center justify-between gap-2">
