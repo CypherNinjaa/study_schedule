@@ -72,19 +72,27 @@ function SaveIndicator() {
           forceReconcileMaterials: true,
         });
         if (res.ok) {
-          toast({
-            kind: 'success',
-            title:
-              res.action === 'pulled'
-                ? 'Updated from Google Drive'
-                : res.action === 'merged'
-                  ? 'Merged local & Google Drive'
-                  : 'Synced to Google Drive',
-            message:
-              res.action === 'pulled'
-                ? 'Loaded latest changes from your other device.'
-                : 'Google Drive productivity-data.json is up to date.',
-          });
+          if (res.throttled) {
+            toast({
+              kind: 'info',
+              title: 'Already up to date',
+              message: 'Google Drive synced just a moment ago.',
+            });
+          } else {
+            toast({
+              kind: 'success',
+              title:
+                res.action === 'pulled'
+                  ? 'Updated from Google Drive'
+                  : res.action === 'merged'
+                    ? 'Merged local & Google Drive'
+                    : 'Synced to Google Drive',
+              message:
+                res.action === 'pulled'
+                  ? 'Loaded latest changes from your other device.'
+                  : 'Google Drive productivity-data.json is up to date.',
+            });
+          }
         } else {
           toast({ kind: 'error', title: 'Google Drive sync failed', message: res.error });
         }
@@ -201,6 +209,10 @@ function SaveIndicator() {
   } else if (saveState === 'dirty') {
     icon = <Cloud size={13} className="text-warn" />;
     label = hasFile ? 'Unsaved changes…' : 'Updating…';
+  } else if (hasDrive && driveState.syncStatus === 'queued') {
+    icon = <Cloud size={13} className="text-accent" />;
+    label = 'Queued for Drive…';
+    title = 'Waiting for edits to pause before syncing to Google Drive — click to sync now';
   } else if (hasGist && hasPendingPush) {
     icon = <Loader2 size={13} className="animate-spin text-muted" />;
     label = hasFile ? 'Saved locally · Queued for Gist' : 'Queued for Gist…';

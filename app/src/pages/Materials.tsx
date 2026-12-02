@@ -62,7 +62,9 @@ import {
   getDriveServerSnapshot,
   getDriveStateSnapshot,
   isGoogleDriveConfigured,
+  markDriveLocalDirty,
   openDriveFile,
+  scheduleDriveWorkspaceSync,
   subscribeDriveState,
   syncWorkspaceWithDrive,
   trashDriveFile,
@@ -73,12 +75,12 @@ import {
 
 function triggerImmediateDriveSync(): void {
   if (!getDriveStateSnapshot().session) return;
-  void syncWorkspaceWithDrive({
-    getData: () => useDataStore.getState().data,
-    applyRemote: (remote) => useDataStore.getState().applyDriveWorkspace(remote),
-    mode: 'auto',
-    silent: true,
-  });
+  markDriveLocalDirty();
+  scheduleDriveWorkspaceSync(
+    () => useDataStore.getState().data,
+    (remote) => useDataStore.getState().applyDriveWorkspace(remote),
+    { delayMs: 1500 },
+  );
 }
 
 const TYPE_CONFIG: Record<MaterialType, { label: string; icon: typeof FileText; color: string }> = {

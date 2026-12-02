@@ -95,11 +95,19 @@ export function getDriveSession(nowMs = Date.now()): DriveSession | null {
   return null;
 }
 
+export const DRIVE_SYNC_DEBOUNCE_MS = 5_000;
+export const DRIVE_MIN_PUSH_INTERVAL_MS = 8_000;
+export const DRIVE_MAX_WAIT_MS = 25_000;
+export const DRIVE_MANUAL_SYNC_COOLDOWN_MS = 4_000;
+export const DRIVE_POLL_INTERVAL_MS = 30_000;
+
 export interface DriveSyncSnapshot {
   session: DriveSession | null;
-  syncStatus: 'idle' | 'syncing' | 'synced' | 'error';
+  syncStatus: 'idle' | 'queued' | 'syncing' | 'synced' | 'error';
   lastSyncedAt: string | null;
   error: string | null;
+  pendingChanges?: boolean;
+  backoffUntil?: number | null;
 }
 
 const driveListeners = new Set<() => void>();
@@ -108,12 +116,16 @@ let currentSnapshot: DriveSyncSnapshot = {
   syncStatus: 'idle',
   lastSyncedAt: null,
   error: null,
+  pendingChanges: false,
+  backoffUntil: null,
 };
 const SERVER_SNAPSHOT: DriveSyncSnapshot = {
   session: null,
   syncStatus: 'idle',
   lastSyncedAt: null,
   error: null,
+  pendingChanges: false,
+  backoffUntil: null,
 };
 
 function updateDriveSnapshot(patch: Partial<DriveSyncSnapshot>): void {
@@ -136,19 +148,111 @@ export function getDriveServerSnapshot(): DriveSyncSnapshot {
 
 let driveSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastKnownRemoteModifiedTime: string | null = null;
-let localDirtySinceSync = false;
+let localEditRevision = 0;
+let syncedEditRevision = 0;
+let firstDirtyAtMs: number | null = null;
+let lastPushCompletedAtMs = 0;
+let lastManualSyncAtMs = 0;
+let lastSyncedContentSnapshot: string | null = null;
+let consecutiveRateLimitErrors = 0;
+let backoffUntilMs = 0;
+let scheduledSyncCallbacks: {
+  getData: () => AppData | null;
+  applyRemote?: (d: AppData) => Promise<void>;
+} | null = null;
+
+function canonicalWorkspaceContent(data: AppData): string {
+  return serialize({ ...data, lastUpdated: '' });
+}
+
+export function isDriveLocalDirty(): boolean {
+  return localEditRevision > syncedEditRevision;
+}
 
 export function resetDriveSyncState(): void {
   lastKnownRemoteModifiedTime = null;
-  localDirtySinceSync = false;
+  localEditRevision = 0;
+  syncedEditRevision = 0;
+  firstDirtyAtMs = null;
+  lastPushCompletedAtMs = 0;
+  lastManualSyncAtMs = 0;
+  lastSyncedContentSnapshot = null;
+  consecutiveRateLimitErrors = 0;
+  backoffUntilMs = 0;
+  scheduledSyncCallbacks = null;
   if (driveSyncTimer) {
     clearTimeout(driveSyncTimer);
     driveSyncTimer = null;
   }
+  updateDriveSnapshot({
+    syncStatus: 'idle',
+    pendingChanges: false,
+    backoffUntil: null,
+    error: null,
+  });
 }
 
 export function markDriveLocalDirty(): void {
-  localDirtySinceSync = true;
+  localEditRevision += 1;
+  if (firstDirtyAtMs === null) {
+    firstDirtyAtMs = Date.now();
+  }
+  if (getDriveSession()) {
+    updateDriveSnapshot({
+      pendingChanges: true,
+      syncStatus: currentSnapshot.syncStatus === 'syncing' ? 'syncing' : 'queued',
+    });
+  }
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(300_000, Math.round(sec * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    return delta > 0 ? Math.min(300_000, delta) : null;
+  }
+  return null;
+}
+
+function isRateLimitOrTransient(status: number, bodyText = ''): boolean {
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  if (status === 403) {
+    const lower = bodyText.toLowerCase();
+    return (
+      lower.includes('ratelimitexceeded') ||
+      lower.includes('userratelimitexceeded') ||
+      lower.includes('quota')
+    );
+  }
+  return false;
+}
+
+function recordDriveBackoff(status: number, retryAfterHeader: string | null, bodyText = ''): boolean {
+  if (!isRateLimitOrTransient(status, bodyText)) return false;
+  consecutiveRateLimitErrors += 1;
+  const retryMs =
+    parseRetryAfterMs(retryAfterHeader) ??
+    Math.min(300_000, 10_000 * 2 ** (consecutiveRateLimitErrors - 1));
+  backoffUntilMs = Date.now() + retryMs;
+  updateDriveSnapshot({
+    syncStatus: 'error',
+    backoffUntil: backoffUntilMs,
+    pendingChanges: isDriveLocalDirty(),
+  });
+  return true;
+}
+
+function clearDriveBackoff(): void {
+  consecutiveRateLimitErrors = 0;
+  backoffUntilMs = 0;
 }
 
 function saveDriveSession(session: DriveSession | null): void {
@@ -161,8 +265,20 @@ function saveDriveSession(session: DriveSession | null): void {
   );
   if (!session || accountChanged) {
     lastKnownRemoteModifiedTime = null;
+    lastSyncedContentSnapshot = null;
+    consecutiveRateLimitErrors = 0;
+    backoffUntilMs = 0;
+    scheduledSyncCallbacks = null;
     if (!session) {
-      localDirtySinceSync = false;
+      localEditRevision = 0;
+      syncedEditRevision = 0;
+      firstDirtyAtMs = null;
+      lastPushCompletedAtMs = 0;
+      lastManualSyncAtMs = 0;
+      if (driveSyncTimer) {
+        clearTimeout(driveSyncTimer);
+        driveSyncTimer = null;
+      }
     }
   }
 
@@ -180,6 +296,8 @@ function saveDriveSession(session: DriveSession | null): void {
   updateDriveSnapshot({
     session,
     syncStatus: session ? currentSnapshot.syncStatus : 'idle',
+    pendingChanges: session ? isDriveLocalDirty() : false,
+    backoffUntil: session && backoffUntilMs > Date.now() ? backoffUntilMs : null,
     error: session ? currentSnapshot.error : null,
   });
 }
@@ -547,14 +665,14 @@ export async function findAllStudyOSFolders(token: string): Promise<string[]> {
   }
 }
 
-export async function findDriveDataFile(
+async function findDriveDataMeta(
   token: string,
   folderId: string,
   skipCache = false,
-): Promise<string | null> {
+): Promise<{ fileId: string; modifiedTime: string | null } | null> {
   const existing = getDriveSession();
   if (!skipCache && existing?.dataFileId && existing.accessToken === token) {
-    return existing.dataFileId;
+    return { fileId: existing.dataFileId, modifiedTime: null };
   }
 
   const queries = [
@@ -572,17 +690,34 @@ export async function findDriveDataFile(
       saveDriveSession(null);
       return null;
     }
-    if (!res.ok) continue;
-    const data = (await res.json()) as { files?: { id: string; name: string }[] };
-    const foundId = data.files?.[0]?.id ?? null;
-    if (foundId) {
-      if (existing && existing.accessToken === token) {
-        saveDriveSession({ ...existing, dataFileId: foundId });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      if (recordDriveBackoff(res.status, res.headers.get('Retry-After'), errText)) {
+        throw new Error(`Google Drive rate limit (${res.status}). Backing off automatically.`);
       }
-      return foundId;
+      continue;
+    }
+    const data = (await res.json()) as {
+      files?: { id: string; name: string; modifiedTime?: string }[];
+    };
+    const found = data.files?.[0];
+    if (found?.id) {
+      if (existing && existing.accessToken === token) {
+        saveDriveSession({ ...existing, dataFileId: found.id });
+      }
+      return { fileId: found.id, modifiedTime: found.modifiedTime ?? null };
     }
   }
   return null;
+}
+
+export async function findDriveDataFile(
+  token: string,
+  folderId: string,
+  skipCache = false,
+): Promise<string | null> {
+  const meta = await findDriveDataMeta(token, folderId, skipCache);
+  return meta?.fileId ?? null;
 }
 
 /**
@@ -702,6 +837,8 @@ export async function loadWorkspaceFromDrive(
       return { ok: false, error: 'Google Drive session expired.' };
     }
     if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      recordDriveBackoff(res.status, res.headers.get('Retry-After'), errText);
       return { ok: false, error: `Could not read workspace file (${res.status}).` };
     }
     const text = await res.text();
@@ -719,6 +856,10 @@ export async function loadWorkspaceFromDrive(
         error: validated.errors.join(' ') || 'Drive workspace file is invalid.',
       };
     }
+
+    clearDriveBackoff();
+    // Fingerprint raw Drive content before local folder reconciliation so new items still push once.
+    lastSyncedContentSnapshot = canonicalWorkspaceContent(validated.data);
 
     const foundFolders = await findAllStudyOSFolders(session.accessToken);
     const targetFolders = foundFolders.length > 0 ? foundFolders : [folderId];
@@ -748,14 +889,60 @@ export async function loadWorkspaceFromDrive(
 
 export async function saveWorkspaceToDrive(
   data: AppData,
-): Promise<{ ok: true; fileId: string } | { ok: false; error: string }> {
+  opts?: { force?: boolean },
+): Promise<{ ok: true; fileId: string; skipped?: boolean } | { ok: false; error: string }> {
   const session = getDriveSession();
   if (!session) return { ok: false, error: 'Not connected' };
 
-  updateDriveSnapshot({ syncStatus: 'syncing', error: null });
+  const revAtStart = localEditRevision;
+  const fingerprint = canonicalWorkspaceContent(data);
+
+  if (
+    !opts?.force &&
+    session.dataFileId &&
+    lastSyncedContentSnapshot !== null &&
+    fingerprint === lastSyncedContentSnapshot
+  ) {
+    syncedEditRevision = Math.max(syncedEditRevision, revAtStart);
+    const stillDirty = isDriveLocalDirty();
+    firstDirtyAtMs = stillDirty ? (firstDirtyAtMs ?? Date.now()) : null;
+    updateDriveSnapshot({
+      syncStatus: stillDirty ? 'queued' : 'synced',
+      pendingChanges: stillDirty,
+      error: null,
+    });
+    return { ok: true, fileId: session.dataFileId, skipped: true };
+  }
+
+  if (!opts?.force && backoffUntilMs > Date.now()) {
+    return {
+      ok: false,
+      error: 'Google Drive rate limit active. Retrying automatically shortly.',
+    };
+  }
+
   try {
     const folderId = await ensureStudyOSFolder(session.accessToken);
     const existingFileId = await findDriveDataFile(session.accessToken, folderId);
+
+    if (
+      !opts?.force &&
+      existingFileId &&
+      lastSyncedContentSnapshot !== null &&
+      fingerprint === lastSyncedContentSnapshot
+    ) {
+      syncedEditRevision = Math.max(syncedEditRevision, revAtStart);
+      const stillDirty = isDriveLocalDirty();
+      firstDirtyAtMs = stillDirty ? (firstDirtyAtMs ?? Date.now()) : null;
+      updateDriveSnapshot({
+        syncStatus: stillDirty ? 'queued' : 'synced',
+        pendingChanges: stillDirty,
+        error: null,
+      });
+      return { ok: true, fileId: existingFileId, skipped: true };
+    }
+
+    updateDriveSnapshot({ syncStatus: 'syncing', error: null });
     const jsonText = serialize(data);
 
     if (existingFileId) {
@@ -775,8 +962,23 @@ export async function saveWorkspaceToDrive(
         return { ok: false, error: 'Google Drive session expired.' };
       }
       if (!res.ok) {
-        const errMsg = `Failed to update Drive backup (${res.status}).`;
-        updateDriveSnapshot({ syncStatus: 'error', error: errMsg });
+        const errText = await res.text().catch(() => '');
+        const backedOff = recordDriveBackoff(res.status, res.headers.get('Retry-After'), errText);
+        const errMsg = backedOff
+          ? `Google Drive rate limit hit (${res.status}). Backing off automatically.`
+          : `Failed to update Drive backup (${res.status}).`;
+        updateDriveSnapshot({
+          syncStatus: 'error',
+          error: errMsg,
+          backoffUntil: backedOff ? backoffUntilMs : null,
+          pendingChanges: isDriveLocalDirty(),
+        });
+        if (backedOff && isDriveLocalDirty() && scheduledSyncCallbacks) {
+          scheduleDriveWorkspaceSync(
+            scheduledSyncCallbacks.getData,
+            scheduledSyncCallbacks.applyRemote,
+          );
+        }
         return { ok: false, error: errMsg };
       }
       try {
@@ -785,10 +987,17 @@ export async function saveWorkspaceToDrive(
       } catch {
         /* ignore optional body */
       }
-      localDirtySinceSync = false;
+      clearDriveBackoff();
+      lastSyncedContentSnapshot = fingerprint;
+      lastPushCompletedAtMs = Date.now();
+      syncedEditRevision = Math.max(syncedEditRevision, revAtStart);
+      const stillDirty = isDriveLocalDirty();
+      firstDirtyAtMs = stillDirty ? (firstDirtyAtMs ?? Date.now()) : null;
       updateDriveSnapshot({
-        syncStatus: 'synced',
+        syncStatus: stillDirty ? 'queued' : 'synced',
         lastSyncedAt: new Date().toISOString(),
+        pendingChanges: stillDirty,
+        backoffUntil: null,
         error: null,
       });
       return { ok: true, fileId: existingFileId };
@@ -819,20 +1028,36 @@ export async function saveWorkspaceToDrive(
       return { ok: false, error: 'Google Drive session expired.' };
     }
     if (!res.ok) {
-      const errMsg = `Failed to create Drive backup (${res.status}).`;
-      updateDriveSnapshot({ syncStatus: 'error', error: errMsg });
+      const errText = await res.text().catch(() => '');
+      const backedOff = recordDriveBackoff(res.status, res.headers.get('Retry-After'), errText);
+      const errMsg = backedOff
+        ? `Google Drive rate limit hit (${res.status}). Backing off automatically.`
+        : `Failed to create Drive backup (${res.status}).`;
+      updateDriveSnapshot({
+        syncStatus: 'error',
+        error: errMsg,
+        backoffUntil: backedOff ? backoffUntilMs : null,
+        pendingChanges: isDriveLocalDirty(),
+      });
       return { ok: false, error: errMsg };
     }
     const created = (await res.json()) as { id: string; modifiedTime?: string };
     if (created.modifiedTime) lastKnownRemoteModifiedTime = created.modifiedTime;
-    localDirtySinceSync = false;
+    clearDriveBackoff();
+    lastSyncedContentSnapshot = fingerprint;
+    lastPushCompletedAtMs = Date.now();
+    syncedEditRevision = Math.max(syncedEditRevision, revAtStart);
+    const stillDirty = isDriveLocalDirty();
+    firstDirtyAtMs = stillDirty ? (firstDirtyAtMs ?? Date.now()) : null;
     const latest = getDriveSession();
     if (latest && latest.accessToken === session.accessToken) {
       saveDriveSession({ ...latest, folderId, dataFileId: created.id });
     }
     updateDriveSnapshot({
-      syncStatus: 'synced',
+      syncStatus: stillDirty ? 'queued' : 'synced',
       lastSyncedAt: new Date().toISOString(),
+      pendingChanges: stillDirty,
+      backoffUntil: null,
       error: null,
     });
     return { ok: true, fileId: created.id };
@@ -849,19 +1074,62 @@ export async function saveWorkspaceToDrive(
 export function scheduleDriveWorkspaceSync(
   getData: () => AppData | null,
   applyRemote?: (d: AppData) => Promise<void>,
+  opts?: { delayMs?: number },
 ): void {
   if (!getDriveSession()) return;
+  scheduledSyncCallbacks = { getData, applyRemote };
+
+  const now = Date.now();
+  if (firstDirtyAtMs === null) {
+    firstDirtyAtMs = now;
+  }
+
+  const baseDelay = Math.max(250, opts?.delayMs ?? DRIVE_SYNC_DEBOUNCE_MS);
+  const elapsedSinceFirstDirty = Math.max(0, now - firstDirtyAtMs);
+  const rawDebounceDelay =
+    elapsedSinceFirstDirty >= DRIVE_MAX_WAIT_MS
+      ? 0
+      : Math.min(baseDelay, Math.max(0, DRIVE_MAX_WAIT_MS - elapsedSinceFirstDirty));
+  const cooldownRemain =
+    lastPushCompletedAtMs > 0
+      ? Math.max(0, lastPushCompletedAtMs + DRIVE_MIN_PUSH_INTERVAL_MS - now)
+      : 0;
+  const backoffRemain = backoffUntilMs > now ? backoffUntilMs - now : 0;
+  const delay = Math.max(rawDebounceDelay, cooldownRemain, backoffRemain);
+
   if (driveSyncTimer) clearTimeout(driveSyncTimer);
+
+  updateDriveSnapshot({
+    pendingChanges: true,
+    syncStatus:
+      currentSnapshot.syncStatus === 'syncing'
+        ? 'syncing'
+        : backoffRemain > 0
+          ? 'error'
+          : 'queued',
+  });
+
   driveSyncTimer = setTimeout(() => {
     driveSyncTimer = null;
-    const latest = getData();
-    if (!latest || !getDriveSession()) return;
-    if (applyRemote) {
-      void syncWorkspaceWithDrive({ getData, applyRemote, mode: 'auto', silent: true });
+    const cbs = scheduledSyncCallbacks;
+    if (!cbs || !getDriveSession()) return;
+    if (backoffUntilMs > Date.now()) {
+      scheduleDriveWorkspaceSync(cbs.getData, cbs.applyRemote, opts);
+      return;
+    }
+    const latest = cbs.getData();
+    if (!latest) return;
+    if (cbs.applyRemote) {
+      void syncWorkspaceWithDrive({
+        getData: cbs.getData,
+        applyRemote: cbs.applyRemote,
+        mode: 'auto',
+        silent: true,
+      });
     } else {
       void saveWorkspaceToDrive(latest);
     }
-  }, 2000);
+  }, delay);
 }
 
 /* ---------------------------------------------------------------- */
@@ -1143,32 +1411,48 @@ export interface DriveWorkspaceSyncResult {
   action?: 'pushed' | 'pulled' | 'merged' | 'noop';
   addedMaterials?: number;
   totalMaterials?: number;
+  throttled?: boolean;
   error?: string;
 }
 
 let driveSyncInFlight: Promise<DriveWorkspaceSyncResult> | null = null;
 
 function sameWorkspaceContent(a: AppData, b: AppData): boolean {
-  return serialize({ ...a, lastUpdated: '' }) === serialize({ ...b, lastUpdated: '' });
+  return canonicalWorkspaceContent(a) === canonicalWorkspaceContent(b);
 }
 
 async function fetchRemoteDataMeta(
   token: string,
   folderId: string,
 ): Promise<{ fileId: string; modifiedTime: string | null } | null> {
-  const fileId = await findDriveDataFile(token, folderId, true);
-  if (!fileId) return null;
-  try {
-    const res = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,modifiedTime`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    );
-    if (!res.ok) return { fileId, modifiedTime: null };
-    const meta = (await res.json()) as { id?: string; modifiedTime?: string };
-    return { fileId, modifiedTime: meta.modifiedTime ?? null };
-  } catch {
-    return { fileId, modifiedTime: null };
+  const cachedId = getDriveSession()?.accessToken === token ? getDriveSession()?.dataFileId : undefined;
+  if (cachedId) {
+    try {
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cachedId)}?fields=id,modifiedTime,trashed`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      if (res.status === 401) {
+        saveDriveSession(null);
+        return null;
+      }
+      if (res.ok) {
+        const meta = (await res.json()) as { id?: string; modifiedTime?: string; trashed?: boolean };
+        if (meta.id && !meta.trashed) {
+          return { fileId: meta.id, modifiedTime: meta.modifiedTime ?? null };
+        }
+      } else if (res.status !== 404) {
+        const errText = await res.text().catch(() => '');
+        if (recordDriveBackoff(res.status, res.headers.get('Retry-After'), errText)) {
+          throw new Error(`Google Drive rate limit (${res.status}). Backing off automatically.`);
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('rate limit')) throw err;
+    }
   }
+
+  return findDriveDataMeta(token, folderId, true);
 }
 
 export function syncWorkspaceWithDrive(opts: {
@@ -1189,9 +1473,51 @@ export function syncWorkspaceWithDrive(opts: {
 
     const mode = opts.mode ?? 'auto';
     const localData = opts.getData();
-    if (!localData) return { ok: true, action: 'noop' as const, addedMaterials: 0, totalMaterials: 0 };
+    if (!localData) {
+      return { ok: true, action: 'noop' as const, addedMaterials: 0, totalMaterials: 0 };
+    }
 
-    if (!opts.silent || localDirtySinceSync) {
+    const now = Date.now();
+    if (backoffUntilMs > now && (opts.silent || mode === 'auto')) {
+      if (opts.silent) {
+        return {
+          ok: true,
+          action: 'noop' as const,
+          throttled: true,
+          addedMaterials: 0,
+          totalMaterials: localData.studyMaterials.length,
+        };
+      }
+      return {
+        ok: false,
+        throttled: true,
+        error: 'Google Drive rate limit active. Retrying automatically shortly.',
+      };
+    }
+
+    if (
+      !opts.silent &&
+      mode === 'auto' &&
+      !isDriveLocalDirty() &&
+      lastManualSyncAtMs > 0 &&
+      now - lastManualSyncAtMs < DRIVE_MANUAL_SYNC_COOLDOWN_MS
+    ) {
+      return {
+        ok: true,
+        action: 'noop' as const,
+        throttled: true,
+        addedMaterials: 0,
+        totalMaterials: localData.studyMaterials.length,
+      };
+    }
+
+    if (!opts.silent) {
+      lastManualSyncAtMs = now;
+    }
+
+    const revAtStart = localEditRevision;
+
+    if (!opts.silent || isDriveLocalDirty()) {
       updateDriveSnapshot({ syncStatus: 'syncing', error: null });
     }
 
@@ -1218,7 +1544,11 @@ export function syncWorkspaceWithDrive(opts: {
             : { ok: false, error: pushed.error };
         }
         if (mode === 'pull') {
-          updateDriveSnapshot({ syncStatus: 'synced', error: null });
+          updateDriveSnapshot({
+            syncStatus: isDriveLocalDirty() ? 'queued' : 'synced',
+            pendingChanges: isDriveLocalDirty(),
+            error: null,
+          });
           return {
             ok: true,
             action: 'noop' as const,
@@ -1255,7 +1585,8 @@ export function syncWorkspaceWithDrive(opts: {
         if (loaded.data) {
           const reconciledAdded = loaded.reconciledCount ?? 0;
           await opts.applyRemote(loaded.data);
-          localDirtySinceSync = false;
+          syncedEditRevision = Math.max(syncedEditRevision, revAtStart);
+          firstDirtyAtMs = isDriveLocalDirty() ? firstDirtyAtMs : null;
           if (reconciledAdded > 0) {
             const pushed = await saveWorkspaceToDrive(loaded.data);
             if (!pushed.ok) {
@@ -1263,8 +1594,10 @@ export function syncWorkspaceWithDrive(opts: {
             }
           } else {
             updateDriveSnapshot({
-              syncStatus: 'synced',
+              syncStatus: isDriveLocalDirty() ? 'queued' : 'synced',
               lastSyncedAt: new Date().toISOString(),
+              pendingChanges: isDriveLocalDirty(),
+              backoffUntil: null,
               error: null,
             });
           }
@@ -1293,10 +1626,11 @@ export function syncWorkspaceWithDrive(opts: {
 
           if (
             (!localData.profile.onboarded && remoteData.profile.onboarded) ||
-            (hadKnownRemote && !localDirtySinceSync)
+            (hadKnownRemote && !isDriveLocalDirty())
           ) {
             await opts.applyRemote(remoteData);
-            localDirtySinceSync = false;
+            syncedEditRevision = Math.max(syncedEditRevision, revAtStart);
+            firstDirtyAtMs = isDriveLocalDirty() ? firstDirtyAtMs : null;
             if (reconciledAdded > 0) {
               const pushed = await saveWorkspaceToDrive(remoteData);
               if (!pushed.ok) {
@@ -1304,8 +1638,10 @@ export function syncWorkspaceWithDrive(opts: {
               }
             } else {
               updateDriveSnapshot({
-                syncStatus: 'synced',
+                syncStatus: isDriveLocalDirty() ? 'queued' : 'synced',
                 lastSyncedAt: new Date().toISOString(),
+                pendingChanges: isDriveLocalDirty(),
+                backoffUntil: null,
                 error: null,
               });
             }
@@ -1317,12 +1653,12 @@ export function syncWorkspaceWithDrive(opts: {
             };
           }
 
-          // First sync of a session (!hadKnownRemote) or concurrent local edits (localDirtySinceSync):
+          // First sync of a session (!hadKnownRemote) or concurrent local edits (isDriveLocalDirty()):
           // always merge rather than letting clock skew or newer empty local state overwrite Drive!
           const merged = mergeAppData(localData, remoteData);
           const localNeedsUpdate = !sameWorkspaceContent(localData, merged);
           const remoteNeedsPush =
-            localDirtySinceSync ||
+            isDriveLocalDirty() ||
             mode === 'push' ||
             reconciledAdded > 0 ||
             !sameWorkspaceContent(remoteData, merged);
@@ -1343,10 +1679,13 @@ export function syncWorkspaceWithDrive(opts: {
               : { ok: false, error: pushed.error };
           }
 
-          localDirtySinceSync = false;
+          syncedEditRevision = Math.max(syncedEditRevision, revAtStart);
+          firstDirtyAtMs = isDriveLocalDirty() ? firstDirtyAtMs : null;
           updateDriveSnapshot({
-            syncStatus: 'synced',
+            syncStatus: isDriveLocalDirty() ? 'queued' : 'synced',
             lastSyncedAt: new Date().toISOString(),
+            pendingChanges: isDriveLocalDirty(),
+            backoffUntil: null,
             error: null,
           });
           return {
@@ -1377,8 +1716,8 @@ export function syncWorkspaceWithDrive(opts: {
         }
       }
 
-      if (localDirtySinceSync || mode === 'push') {
-        const pushed = await saveWorkspaceToDrive(localData);
+      if (isDriveLocalDirty() || mode === 'push') {
+        const pushed = await saveWorkspaceToDrive(localData, { force: mode === 'push' });
         return pushed.ok
           ? {
               ok: true,
@@ -1392,6 +1731,8 @@ export function syncWorkspaceWithDrive(opts: {
       updateDriveSnapshot({
         syncStatus: 'synced',
         lastSyncedAt: currentSnapshot.lastSyncedAt ?? new Date().toISOString(),
+        pendingChanges: false,
+        backoffUntil: null,
         error: null,
       });
       return {
@@ -1402,11 +1743,26 @@ export function syncWorkspaceWithDrive(opts: {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Drive sync failed.';
-      updateDriveSnapshot({ syncStatus: 'error', error: msg });
+      updateDriveSnapshot({
+        syncStatus: 'error',
+        error: msg,
+        backoffUntil: backoffUntilMs > Date.now() ? backoffUntilMs : null,
+      });
       return { ok: false, error: msg };
     }
   })().finally(() => {
     driveSyncInFlight = null;
+    if (
+      isDriveLocalDirty() &&
+      getDriveSession() &&
+      scheduledSyncCallbacks &&
+      Date.now() >= backoffUntilMs
+    ) {
+      scheduleDriveWorkspaceSync(
+        scheduledSyncCallbacks.getData,
+        scheduledSyncCallbacks.applyRemote,
+      );
+    }
   });
 
   return driveSyncInFlight;
@@ -1419,6 +1775,7 @@ export function startDriveAutoSync(
   let lastFocusCheck = 0;
   const runSilent = () => {
     if (!getDriveSession()) return;
+    if (backoffUntilMs > Date.now()) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     void syncWorkspaceWithDrive({ getData, applyRemote, mode: 'auto', silent: true });
   };
@@ -1426,18 +1783,18 @@ export function startDriveAutoSync(
   const onVisibleOrFocus = () => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     const now = Date.now();
-    if (now - lastFocusCheck < 3000) return;
+    if (now - lastFocusCheck < 5_000) return;
     lastFocusCheck = now;
     runSilent();
   };
 
-  // Run an initial check on startup if already connected, then poll every 15s while visible.
+  // Run an initial check on startup if already connected, then poll every 30s while visible.
   runSilent();
   const interval = setInterval(() => {
     if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
       runSilent();
     }
-  }, 15_000);
+  }, DRIVE_POLL_INTERVAL_MS);
 
   if (typeof window !== 'undefined') {
     window.addEventListener('focus', onVisibleOrFocus);

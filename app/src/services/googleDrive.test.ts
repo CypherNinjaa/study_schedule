@@ -2,14 +2,20 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultData } from '@/data/defaults';
 import { serialize } from './schema';
 import {
+  DRIVE_SYNC_DEBOUNCE_MS,
   buildDriveMultipartRequest,
   getDriveSession,
+  getDriveStateSnapshot,
+  isDriveLocalDirty,
   isDriveSessionValid,
   listDriveFolderEntries,
   loadWorkspaceFromDrive,
+  markDriveLocalDirty,
   parseFolderUploadFiles,
   reconcileDriveFolderMaterials,
   resetDriveSyncState,
+  saveWorkspaceToDrive,
+  scheduleDriveWorkspaceSync,
   syncWorkspaceWithDrive,
   uploadFolderToDrive,
   type DriveSession,
@@ -510,5 +516,235 @@ describe('reconcileDriveFolderMaterials & cross-device syncWorkspaceWithDrive', 
     expect(res.totalMaterials).toBe(2);
     expect(currentLocal.studyMaterials.map((m) => m.title)).toEqual(['Syllabus', 'PYQ Folder']);
     expect(pushedToDrive).toBe(true);
+  });
+});
+
+describe('Google Drive anti-flooding safeguards', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    resetDriveSyncState();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('coalesces 10 rapid edits into a single Drive PATCH after debounce', async () => {
+    vi.useFakeTimers({ now: 1_764_700_000_000 });
+    stubSessionWindow({
+      accessToken: 'ya29.burst',
+      expiresAt: Date.now() + 3600_000,
+      folderId: 'folder-root',
+      dataFileId: 'data-1',
+    });
+
+    let patchCount = 0;
+    const data = createDefaultData('2026-12-03T10:00:00.000Z');
+    data.profile.onboarded = true;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        const method = init?.method || 'GET';
+        if (u.includes('/upload/drive/v3/files/data-1') && method === 'PATCH') {
+          patchCount += 1;
+          return new Response(
+            JSON.stringify({ id: 'data-1', modifiedTime: new Date(Date.now()).toISOString() }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+
+    for (let i = 0; i < 10; i++) {
+      data.profile.name = `User ${i}`;
+      markDriveLocalDirty();
+      scheduleDriveWorkspaceSync(() => data);
+      await vi.advanceTimersByTimeAsync(300);
+    }
+
+    expect(patchCount).toBe(0);
+    expect(getDriveStateSnapshot().syncStatus).toBe('queued');
+
+    await vi.advanceTimersByTimeAsync(DRIVE_SYNC_DEBOUNCE_MS + 100);
+    expect(patchCount).toBe(1);
+    expect(isDriveLocalDirty()).toBe(false);
+  });
+
+  it('skips redundant PATCH uploads when workspace content fingerprint is unchanged', async () => {
+    stubSessionWindow({
+      accessToken: 'ya29.dedup',
+      expiresAt: Date.now() + 3600_000,
+      folderId: 'folder-root',
+      dataFileId: 'data-1',
+    });
+
+    let patchCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        const method = init?.method || 'GET';
+        if (u.includes('/upload/drive/v3/files/data-1') && method === 'PATCH') {
+          patchCount += 1;
+          return new Response(
+            JSON.stringify({ id: 'data-1', modifiedTime: '2026-12-03T10:01:00.000Z' }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+
+    const data = createDefaultData('2026-12-03T10:00:00.000Z');
+    const first = await saveWorkspaceToDrive(data);
+    expect(first.ok).toBe(true);
+    expect(patchCount).toBe(1);
+
+    const identicalWithNewerStamp = { ...data, lastUpdated: '2026-12-03T23:59:59.000Z' };
+    const second = await saveWorkspaceToDrive(identicalWithNewerStamp);
+    expect(second).toMatchObject({ ok: true, fileId: 'data-1', skipped: true });
+    expect(patchCount).toBe(1);
+  });
+
+  it('preserves dirty state if edits happen while a Drive upload is in flight', async () => {
+    stubSessionWindow({
+      accessToken: 'ya29.inflight',
+      expiresAt: Date.now() + 3600_000,
+      folderId: 'folder-root',
+      dataFileId: 'data-1',
+    });
+
+    let releasePatch: (() => void) | undefined;
+    const patchGate = new Promise<void>((res) => {
+      releasePatch = res;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (u.includes('/upload/drive/v3/files/data-1') && init?.method === 'PATCH') {
+          await patchGate;
+          return new Response(
+            JSON.stringify({ id: 'data-1', modifiedTime: '2026-12-03T10:02:00.000Z' }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+
+    const data = createDefaultData('2026-12-03T10:00:00.000Z');
+    markDriveLocalDirty();
+    const inFlight = saveWorkspaceToDrive(data);
+
+    // Wait a tick so fetch starts, then record another edit before upload resolves.
+    await new Promise((r) => setTimeout(r, 10));
+    markDriveLocalDirty();
+    releasePatch?.();
+
+    const res = await inFlight;
+    expect(res.ok).toBe(true);
+    expect(isDriveLocalDirty()).toBe(true);
+    expect(getDriveStateSnapshot().pendingChanges).toBe(true);
+    expect(getDriveStateSnapshot().syncStatus).toBe('queued');
+  });
+
+  it('activates exponential backoff on HTTP 429 and skips silent sync calls until cooldown ends', async () => {
+    vi.useFakeTimers({ now: 1_764_700_000_000 });
+    stubSessionWindow({
+      accessToken: 'ya29.backoff',
+      expiresAt: Date.now() + 3600_000,
+      folderId: 'folder-root',
+      dataFileId: 'data-1',
+    });
+
+    let fetchCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        fetchCalls += 1;
+        return new Response('Rate Limit Exceeded', {
+          status: 429,
+          headers: { 'Retry-After': '12' },
+        });
+      }),
+    );
+
+    const data = createDefaultData('2026-12-03T10:00:00.000Z');
+    const failed = await saveWorkspaceToDrive(data);
+    expect(failed.ok).toBe(false);
+    expect(fetchCalls).toBe(1);
+    expect((getDriveStateSnapshot().backoffUntil ?? 0) >= Date.now() + 11_000).toBe(true);
+
+    const skippedDuringBackoff = await syncWorkspaceWithDrive({
+      getData: () => data,
+      applyRemote: async () => {},
+      mode: 'auto',
+      silent: true,
+    });
+    expect(skippedDuringBackoff).toMatchObject({ ok: true, action: 'noop', throttled: true });
+    expect(fetchCalls).toBe(1);
+  });
+
+  it('throttles repeated manual sync clicks within cooldown when workspace is clean', async () => {
+    vi.useFakeTimers({ now: 1_764_700_000_000 });
+    stubSessionWindow({
+      accessToken: 'ya29.cooldown',
+      expiresAt: Date.now() + 3600_000,
+      folderId: 'folder-root',
+      dataFileId: 'data-1',
+    });
+
+    const remoteData = createDefaultData('2026-12-03T10:00:00.000Z');
+    remoteData.profile.onboarded = true;
+    let currentLocal = structuredClone(remoteData);
+    let fetchCalls = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        fetchCalls += 1;
+        const u = String(input);
+        if (u.includes('/files/data-1?fields=id,modifiedTime')) {
+          return new Response(
+            JSON.stringify({ id: 'data-1', modifiedTime: '2026-12-03T10:00:00.000Z', trashed: false }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/files/data-1?alt=media')) {
+          return new Response(serialize(remoteData), { status: 200 });
+        }
+        if (u.includes('StudyOS%20Materials') || u.includes('folder-root')) {
+          return new Response(JSON.stringify({ files: [] }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+
+    const first = await syncWorkspaceWithDrive({
+      getData: () => currentLocal,
+      applyRemote: async (d) => {
+        currentLocal = d;
+      },
+      mode: 'auto',
+      silent: false,
+    });
+    expect(first.ok).toBe(true);
+    const callsAfterFirst = fetchCalls;
+    expect(callsAfterFirst).toBeGreaterThan(0);
+
+    await vi.advanceTimersByTimeAsync(500);
+    const second = await syncWorkspaceWithDrive({
+      getData: () => currentLocal,
+      applyRemote: async (d) => {
+        currentLocal = d;
+      },
+      mode: 'auto',
+      silent: false,
+    });
+    expect(second).toMatchObject({ ok: true, action: 'noop', throttled: true });
+    expect(fetchCalls).toBe(callsAfterFirst);
   });
 });
