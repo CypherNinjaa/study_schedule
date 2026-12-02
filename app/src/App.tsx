@@ -30,6 +30,7 @@ import { Calendar } from '@/pages/Calendar';
 import { addDaysISO, todayISO } from '@/utils/date';
 import { materialiseRecurring } from '@/store/actions';
 import { useReminders } from '@/hooks/useReminders';
+import { startDriveAutoSync } from '@/services/googleDrive';
 import { FloatingPomodoroWidget } from '@/components/study/FloatingPomodoroWidget';
 
 // Analytics pulls in Recharts, so it loads on demand.
@@ -69,6 +70,14 @@ export default function App() {
   }, [boot]);
 
   useReminders(bootPhase === 'ready' && onboarded);
+
+  useEffect(() => {
+    if (bootPhase !== 'ready' || !onboarded) return;
+    return startDriveAutoSync(
+      () => useDataStore.getState().data,
+      (remote) => useDataStore.getState().applyDriveWorkspace(remote),
+    );
+  }, [bootPhase, onboarded]);
 
   useEffect(() => {
     applyTheme(themeMode);

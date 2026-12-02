@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowUp,
   ChevronRight,
+  Cloud,
   Copy,
   ExternalLink,
   Folder,
@@ -21,10 +22,15 @@ import {
   isDirectoryPickerSupported,
   listDirectoryEntries,
   openFileHandleInBrowser,
-  type FolderEntry,
   type FSDirectoryHandle,
   type FSFileHandle,
 } from '@/services/fileStorage';
+import {
+  connectGoogleDrive,
+  listDriveFolderEntries,
+  openDriveFile,
+  type DriveFolderEntry,
+} from '@/services/googleDrive';
 import {
   classifyFileExtension,
   formatFileSize,
@@ -34,23 +40,46 @@ import {
 } from '@/services/materialUtils';
 import { getCategoryIcon } from '@/components/materials/categoryIcons';
 import type { OpenWithTarget } from '@/components/materials/OpenWithModal';
+import { GoogleMark } from '@/components/ui/GoogleMark';
 import { Card } from '@/components/ui/Primitives';
 import { useFeedbackStore } from '@/store/useFeedbackStore';
 import { formatDateShort } from '@/utils/date';
 import { cn } from '@/utils/misc';
 
-interface BreadcrumbSegment {
+interface LocalBreadcrumb {
   name: string;
   handle: FSDirectoryHandle;
 }
 
-type ExplorerStatus = 'loading' | 'ready' | 'unlinked' | 'permission-required' | 'error';
+interface CloudBreadcrumb {
+  name: string;
+  folderId: string;
+}
+
+interface ExplorerItem {
+  id: string;
+  name: string;
+  kind: 'file' | 'directory';
+  size?: number;
+  lastModified?: number;
+  localHandle?: FSFileHandle | FSDirectoryHandle;
+  driveEntry?: DriveFolderEntry;
+}
+
+type ExplorerStatus =
+  | 'loading'
+  | 'ready'
+  | 'unlinked'
+  | 'permission-required'
+  | 'auth-required'
+  | 'error';
 
 export function FolderExplorer({
   material,
   onBack,
   onOpenWith,
   onPinFile,
+  onPinCloudFile,
   onLinkFolder,
 }: {
   material: StudyMaterial;
@@ -61,13 +90,18 @@ export function FolderExplorer({
     fileMeta: { name: string; size?: number },
     relativeSegments: string[],
   ) => Promise<void>;
+  onPinCloudFile?: (entry: DriveFolderEntry) => void;
   onLinkFolder: (material: StudyMaterial) => Promise<FSDirectoryHandle | null>;
 }) {
   const toast = useFeedbackStore((s) => s.toast);
+  const isCloudFolder = Boolean(
+    material.driveFileId && (material.cloudProvider === 'gdrive' || !material.fileHandleKey),
+  );
 
   const [rootHandle, setRootHandle] = useState<FSDirectoryHandle | null>(null);
-  const [stack, setStack] = useState<BreadcrumbSegment[]>([]);
-  const [entries, setEntries] = useState<FolderEntry[]>([]);
+  const [localStack, setLocalStack] = useState<LocalBreadcrumb[]>([]);
+  const [driveStack, setDriveStack] = useState<CloudBreadcrumb[]>([]);
+  const [items, setItems] = useState<ExplorerItem[]>([]);
   const [status, setStatus] = useState<ExplorerStatus>('loading');
   const [errorMessage, setErrorMessage] = useState('');
   const [selectedName, setSelectedName] = useState<string | null>(null);
@@ -75,22 +109,39 @@ export function FolderExplorer({
   const [sortBy, setSortBy] = useState<FolderSortKey>('name');
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
 
-  const currentHandle = stack.length > 0 ? stack[stack.length - 1].handle : rootHandle;
-  const relativeSegments = useMemo(() => stack.map((s) => s.name), [stack]);
+  const currentLocalHandle =
+    localStack.length > 0 ? localStack[localStack.length - 1].handle : rootHandle;
+  const currentDriveFolderId =
+    driveStack.length > 0 ? driveStack[driveStack.length - 1].folderId : (material.driveFileId ?? null);
 
-  const loadDirectory = useCallback(
+  const relativeSegments = useMemo(
+    () => (isCloudFolder ? driveStack.map((s) => s.name) : localStack.map((s) => s.name)),
+    [isCloudFolder, driveStack, localStack],
+  );
+  const depth = isCloudFolder ? driveStack.length : localStack.length;
+
+  const loadLocalDirectory = useCallback(
     async (dir: FSDirectoryHandle, requestPermission: boolean) => {
       setStatus('loading');
       setErrorMessage('');
       const res = await listDirectoryEntries(dir, { requestPermission });
       if (res.status === 'ok') {
-        setEntries(res.entries);
+        setItems(
+          res.entries.map((e) => ({
+            id: `${e.kind}:${e.name}`,
+            name: e.name,
+            kind: e.kind,
+            size: e.size,
+            lastModified: e.lastModified,
+            localHandle: e.handle,
+          })),
+        );
         setStatus('ready');
       } else if (res.status === 'permission-required') {
-        setEntries([]);
+        setItems([]);
         setStatus('permission-required');
       } else {
-        setEntries([]);
+        setItems([]);
         setStatus('error');
         setErrorMessage(res.error || 'Could not read folder contents.');
       }
@@ -98,16 +149,48 @@ export function FolderExplorer({
     [],
   );
 
+  const loadCloudDirectory = useCallback(async (folderId: string) => {
+    setStatus('loading');
+    setErrorMessage('');
+    const res = await listDriveFolderEntries(folderId);
+    if (res.status === 'ok') {
+      setItems(
+        res.entries.map((e) => ({
+          id: e.id,
+          name: e.name,
+          kind: e.kind,
+          size: e.size,
+          lastModified: e.lastModified,
+          driveEntry: e,
+        })),
+      );
+      setStatus('ready');
+    } else if (res.status === 'auth-required') {
+      setItems([]);
+      setStatus('auth-required');
+    } else {
+      setItems([]);
+      setStatus('error');
+      setErrorMessage(res.error || 'Could not read Google Drive folder contents.');
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     async function init() {
-      setStack([]);
+      setLocalStack([]);
+      setDriveStack([]);
       setSelectedName(null);
       setSearch('');
 
+      if (isCloudFolder && material.driveFileId) {
+        await loadCloudDirectory(material.driveFileId);
+        return;
+      }
+
       if (!material.fileHandleKey) {
         setRootHandle(null);
-        setEntries([]);
+        setItems([]);
         setStatus('unlinked');
         return;
       }
@@ -118,86 +201,158 @@ export function FolderExplorer({
 
       if (!handle) {
         setRootHandle(null);
-        setEntries([]);
+        setItems([]);
         setStatus('unlinked');
         return;
       }
 
       setRootHandle(handle);
-      await loadDirectory(handle, false);
+      await loadLocalDirectory(handle, false);
     }
     void init();
     return () => {
       cancelled = true;
     };
-  }, [material.fileHandleKey, loadDirectory]);
+  }, [
+    isCloudFolder,
+    material.driveFileId,
+    material.fileHandleKey,
+    loadLocalDirectory,
+    loadCloudDirectory,
+  ]);
 
-  const visibleEntries = useMemo(() => {
+  const visibleItems = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const filtered = q
-      ? entries.filter((e) => e.name.toLowerCase().includes(q))
-      : entries;
+    const filtered = q ? items.filter((e) => e.name.toLowerCase().includes(q)) : items;
     return sortFolderEntries(filtered, sortBy);
-  }, [entries, search, sortBy]);
+  }, [items, search, sortBy]);
 
   const folderCount = useMemo(
-    () => visibleEntries.filter((e) => e.kind === 'directory').length,
-    [visibleEntries],
+    () => visibleItems.filter((e) => e.kind === 'directory').length,
+    [visibleItems],
   );
-  const fileCount = visibleEntries.length - folderCount;
-
-  const navigateIntoDirectory = useCallback(
-    async (dirHandle: FSDirectoryHandle, name: string) => {
-      setStack((prev) => [...prev, { name, handle: dirHandle }]);
-      setSelectedName(null);
-      setSearch('');
-      await loadDirectory(dirHandle, false);
-    },
-    [loadDirectory],
-  );
+  const fileCount = visibleItems.length - folderCount;
 
   const navigateUp = useCallback(async () => {
-    if (stack.length === 0) return;
-    const nextStack = stack.slice(0, -1);
+    if (isCloudFolder) {
+      if (driveStack.length === 0) return;
+      const nextStack = driveStack.slice(0, -1);
+      const targetId =
+        nextStack.length > 0
+          ? nextStack[nextStack.length - 1].folderId
+          : material.driveFileId;
+      setDriveStack(nextStack);
+      setSelectedName(null);
+      setSearch('');
+      if (targetId) await loadCloudDirectory(targetId);
+      return;
+    }
+
+    if (localStack.length === 0) return;
+    const nextStack = localStack.slice(0, -1);
     const target = nextStack.length > 0 ? nextStack[nextStack.length - 1].handle : rootHandle;
-    setStack(nextStack);
+    setLocalStack(nextStack);
     setSelectedName(null);
     setSearch('');
-    if (target) await loadDirectory(target, false);
-  }, [stack, rootHandle, loadDirectory]);
+    if (target) await loadLocalDirectory(target, false);
+  }, [
+    isCloudFolder,
+    driveStack,
+    material.driveFileId,
+    loadCloudDirectory,
+    localStack,
+    rootHandle,
+    loadLocalDirectory,
+  ]);
 
   const navigateToLevel = useCallback(
     async (index: number) => {
-      if (index < 0) {
-        setStack([]);
+      if (isCloudFolder) {
+        if (index < 0) {
+          setDriveStack([]);
+          setSelectedName(null);
+          setSearch('');
+          if (material.driveFileId) await loadCloudDirectory(material.driveFileId);
+          return;
+        }
+        const nextStack = driveStack.slice(0, index + 1);
+        const targetId = nextStack[nextStack.length - 1]?.folderId;
+        setDriveStack(nextStack);
         setSelectedName(null);
         setSearch('');
-        if (rootHandle) await loadDirectory(rootHandle, false);
+        if (targetId) await loadCloudDirectory(targetId);
         return;
       }
-      const nextStack = stack.slice(0, index + 1);
+
+      if (index < 0) {
+        setLocalStack([]);
+        setSelectedName(null);
+        setSearch('');
+        if (rootHandle) await loadLocalDirectory(rootHandle, false);
+        return;
+      }
+      const nextStack = localStack.slice(0, index + 1);
       const target = nextStack[nextStack.length - 1]?.handle;
-      setStack(nextStack);
+      setLocalStack(nextStack);
       setSelectedName(null);
       setSearch('');
-      if (target) await loadDirectory(target, false);
+      if (target) await loadLocalDirectory(target, false);
     },
-    [stack, rootHandle, loadDirectory],
+    [
+      isCloudFolder,
+      driveStack,
+      material.driveFileId,
+      loadCloudDirectory,
+      localStack,
+      rootHandle,
+      loadLocalDirectory,
+    ],
   );
 
-  const openFileEntry = useCallback(
-    async (entry: FolderEntry, forceAskApp = false) => {
-      if (entry.kind !== 'file') return;
-      const fileHandle = entry.handle as FSFileHandle;
-      const cls = classifyFileExtension(entry.name);
-      const fullPath = joinLocalPath(material.filePath, [...relativeSegments, entry.name]);
+  const openFileItem = useCallback(
+    async (item: ExplorerItem, forceAskApp = false) => {
+      if (item.kind !== 'file') return;
+      const cls = classifyFileExtension(item.name);
+
+      if (item.driveEntry) {
+        if (!forceAskApp && cls.defaultAction === 'browser') {
+          await openDriveFile(
+            {
+              driveFileId: item.driveEntry.id,
+              driveWebViewLink: item.driveEntry.webViewLink,
+              fileName: item.name,
+            },
+            'web',
+          );
+          toast({
+            kind: 'success',
+            title: `Opened ${item.name}`,
+            message: 'Opened from Google Drive in a new tab.',
+          });
+          return;
+        }
+
+        onOpenWith({
+          fileName: item.name,
+          fileSize: item.size,
+          handle: null,
+          fullPath: null,
+          driveFileId: item.driveEntry.id,
+          driveWebViewLink: item.driveEntry.webViewLink || null,
+        });
+        return;
+      }
+
+      if (!item.localHandle) return;
+      const fileHandle = item.localHandle as FSFileHandle;
+      const fullPath = joinLocalPath(material.filePath, [...relativeSegments, item.name]);
 
       if (!forceAskApp && cls.defaultAction === 'browser') {
         const ok = await openFileHandleInBrowser(fileHandle);
         if (ok) {
           toast({
             kind: 'success',
-            title: `Opened ${entry.name}`,
+            title: `Opened ${item.name}`,
             message: cls.suggestedApps[0]?.name || 'Opened in browser',
           });
           return;
@@ -205,8 +360,8 @@ export function FolderExplorer({
       }
 
       onOpenWith({
-        fileName: entry.name,
-        fileSize: entry.size,
+        fileName: item.name,
+        fileSize: item.size,
         handle: fileHandle,
         fullPath,
       });
@@ -215,23 +370,51 @@ export function FolderExplorer({
   );
 
   const handleOpenEntry = useCallback(
-    async (entry: FolderEntry) => {
-      if (entry.kind === 'directory') {
-        await navigateIntoDirectory(entry.handle as FSDirectoryHandle, entry.name);
-      } else {
-        await openFileEntry(entry, false);
+    async (item: ExplorerItem) => {
+      if (item.kind === 'directory') {
+        if (item.driveEntry) {
+          setDriveStack((prev) => [...prev, { name: item.name, folderId: item.driveEntry!.id }]);
+          setSelectedName(null);
+          setSearch('');
+          await loadCloudDirectory(item.driveEntry.id);
+          return;
+        }
+        if (item.localHandle) {
+          const dir = item.localHandle as FSDirectoryHandle;
+          setLocalStack((prev) => [...prev, { name: item.name, handle: dir }]);
+          setSelectedName(null);
+          setSearch('');
+          await loadLocalDirectory(dir, false);
+        }
+        return;
       }
+      await openFileItem(item, false);
     },
-    [navigateIntoDirectory, openFileEntry],
+    [loadCloudDirectory, loadLocalDirectory, openFileItem],
   );
 
   const handleConnectFolder = async () => {
     const dir = await onLinkFolder(material);
     if (!dir) return;
     setRootHandle(dir);
-    setStack([]);
+    setLocalStack([]);
     setSelectedName(null);
-    await loadDirectory(dir, true);
+    await loadLocalDirectory(dir, true);
+  };
+
+  const handleSignInDriveForFolder = async () => {
+    try {
+      await connectGoogleDrive({ prompt: '' });
+      if (currentDriveFolderId) {
+        await loadCloudDirectory(currentDriveFolderId);
+      }
+    } catch (err) {
+      toast({
+        kind: 'error',
+        title: 'Google Drive sign-in failed',
+        message: err instanceof Error ? err.message : 'Unable to connect Google Drive.',
+      });
+    }
   };
 
   const handleCopyStoredPath = async () => {
@@ -249,7 +432,7 @@ export function FolderExplorer({
     const targetTag = (e.target as HTMLElement).tagName;
     if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT') return;
 
-    if (e.key === 'Backspace' && stack.length > 0) {
+    if (e.key === 'Backspace' && depth > 0) {
       e.preventDefault();
       void navigateUp();
       return;
@@ -260,7 +443,7 @@ export function FolderExplorer({
       return;
     }
     if (e.key === 'Enter' && selectedName) {
-      const match = visibleEntries.find((item) => item.name === selectedName);
+      const match = visibleItems.find((item) => item.name === selectedName);
       if (match) {
         e.preventDefault();
         void handleOpenEntry(match);
@@ -271,6 +454,8 @@ export function FolderExplorer({
   const displayCurrentPath =
     joinLocalPath(material.filePath, relativeSegments) ||
     [material.fileName || material.title, ...relativeSegments].join(' / ');
+
+  const breadcrumbs: { name: string }[] = isCloudFolder ? driveStack : localStack;
 
   return (
     <div
@@ -283,19 +468,15 @@ export function FolderExplorer({
       <Card className="p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0 flex-1">
-            <button
-              type="button"
-              className="btn-outline btn-xs gap-1 shrink-0"
-              onClick={onBack}
-            >
+            <button type="button" className="btn-outline btn-xs gap-1 shrink-0" onClick={onBack}>
               <ArrowLeft size={13} /> Materials
             </button>
 
             <button
               type="button"
               className="btn-icon h-7 w-7 shrink-0"
-              onClick={navigateUp}
-              disabled={stack.length === 0}
+              onClick={() => void navigateUp()}
+              disabled={depth === 0}
               title="Up one level (Backspace)"
               aria-label="Up one level"
             >
@@ -312,15 +493,19 @@ export function FolderExplorer({
                 onClick={() => void navigateToLevel(-1)}
                 className={cn(
                   'flex items-center gap-1.5 whitespace-nowrap font-medium transition-colors',
-                  stack.length === 0 ? 'text-accent' : 'text-muted hover:text-ink',
+                  depth === 0 ? 'text-accent' : 'text-muted hover:text-ink',
                 )}
               >
-                <FolderOpen size={13} className="text-amber-500 shrink-0" />
+                {isCloudFolder ? (
+                  <Cloud size={13} className="text-sky-400 shrink-0" />
+                ) : (
+                  <FolderOpen size={13} className="text-amber-500 shrink-0" />
+                )}
                 <span>{material.title}</span>
               </button>
 
-              {stack.map((seg, idx) => {
-                const isLast = idx === stack.length - 1;
+              {breadcrumbs.map((seg, idx) => {
+                const isLast = idx === breadcrumbs.length - 1;
                 return (
                   <div key={`${seg.name}-${idx}`} className="flex items-center gap-1 shrink-0">
                     <ChevronRight size={12} className="text-faint" />
@@ -329,9 +514,7 @@ export function FolderExplorer({
                       onClick={() => void navigateToLevel(idx)}
                       className={cn(
                         'whitespace-nowrap rounded px-1 py-0.5 transition-colors',
-                        isLast
-                          ? 'font-semibold text-accent'
-                          : 'text-muted hover:text-ink',
+                        isLast ? 'font-semibold text-accent' : 'text-muted hover:text-ink',
                       )}
                     >
                       {seg.name}
@@ -343,26 +526,43 @@ export function FolderExplorer({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {currentHandle && (
+            {(isCloudFolder ? currentDriveFolderId : currentLocalHandle) && (
               <button
                 type="button"
                 className="btn-icon h-8 w-8"
-                onClick={() => void loadDirectory(currentHandle, false)}
+                onClick={() =>
+                  isCloudFolder
+                    ? currentDriveFolderId && void loadCloudDirectory(currentDriveFolderId)
+                    : currentLocalHandle && void loadLocalDirectory(currentLocalHandle, false)
+                }
                 title="Refresh folder contents"
                 aria-label="Refresh folder"
               >
                 <RefreshCw size={14} />
               </button>
             )}
-            <button
-              type="button"
-              className="btn-outline btn-xs gap-1"
-              onClick={() => void handleConnectFolder()}
-              title="Link or change local folder"
-            >
-              <Folder size={13} />
-              {rootHandle ? 'Change folder' : 'Link folder'}
-            </button>
+            {isCloudFolder ? (
+              material.driveWebViewLink && (
+                <a
+                  href={material.driveWebViewLink}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn-outline btn-xs gap-1 text-sky-400 border-sky-500/40"
+                >
+                  <ExternalLink size={12} /> Open in Drive
+                </a>
+              )
+            ) : (
+              <button
+                type="button"
+                className="btn-outline btn-xs gap-1"
+                onClick={() => void handleConnectFolder()}
+                title="Link or change local folder"
+              >
+                <Folder size={13} />
+                {rootHandle ? 'Change folder' : 'Link folder'}
+              </button>
+            )}
           </div>
         </div>
 
@@ -427,11 +627,50 @@ export function FolderExplorer({
         )}
       </Card>
 
-      {/* Main File Explorer Pane */}
+      {/* Status states */}
       {status === 'loading' && (
         <Card className="p-10 text-center">
           <p className="text-sm font-medium text-ink">Reading folder contents...</p>
           <p className="mt-1 text-xs text-muted">{displayCurrentPath}</p>
+        </Card>
+      )}
+
+      {status === 'auth-required' && (
+        <Card className="p-8">
+          <div className="mx-auto max-w-md text-center space-y-3">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-sky-500/15 text-sky-400">
+              <Cloud size={24} />
+            </div>
+            <h3 className="text-base font-semibold text-ink">
+              Connect Google Drive to browse &ldquo;{material.title}&rdquo;
+            </h3>
+            <p className="text-xs leading-relaxed text-muted">
+              Sign in with Google once to list all subfolders and open files uploaded inside this
+              cloud folder.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                className="btn-primary btn-sm gap-2"
+                onClick={() => void handleSignInDriveForFolder()}
+              >
+                <GoogleMark size={15} /> Sign in with Google Drive
+              </button>
+              {material.driveWebViewLink && (
+                <a
+                  href={material.driveWebViewLink}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn-outline btn-sm gap-1.5"
+                >
+                  <ExternalLink size={13} /> Open in Google Drive
+                </a>
+              )}
+              <button type="button" className="btn-outline btn-sm" onClick={onBack}>
+                Back
+              </button>
+            </div>
+          </div>
         </Card>
       )}
 
@@ -488,17 +727,19 @@ export function FolderExplorer({
               <ShieldCheck size={24} />
             </div>
             <h3 className="text-base font-semibold text-ink">
-              Grant read permission for &ldquo;{currentHandle?.name || material.title}&rdquo;
+              Grant read permission for &ldquo;{currentLocalHandle?.name || material.title}&rdquo;
             </h3>
             <p className="text-xs leading-relaxed text-muted">
-              Browsers ask once per session before letting StudyOS list files inside a linked
-              local folder.
+              Browsers ask once per session before letting StudyOS list files inside a linked local
+              folder.
             </p>
             <div className="flex items-center justify-center gap-2 pt-1">
               <button
                 type="button"
                 className="btn-primary btn-sm gap-1.5"
-                onClick={() => currentHandle && void loadDirectory(currentHandle, true)}
+                onClick={() =>
+                  currentLocalHandle && void loadLocalDirectory(currentLocalHandle, true)
+                }
               >
                 <ShieldCheck size={14} /> Grant Folder Access
               </button>
@@ -515,13 +756,15 @@ export function FolderExplorer({
           <p className="text-sm font-semibold text-danger">Unable to open folder</p>
           <p className="text-xs text-muted">{errorMessage}</p>
           <div className="flex justify-center gap-2">
-            <button
-              type="button"
-              className="btn-primary btn-sm"
-              onClick={() => void handleConnectFolder()}
-            >
-              Re-link Folder
-            </button>
+            {!isCloudFolder && (
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => void handleConnectFolder()}
+              >
+                Re-link Folder
+              </button>
+            )}
             <button type="button" className="btn-outline btn-sm" onClick={onBack}>
               Back
             </button>
@@ -531,7 +774,7 @@ export function FolderExplorer({
 
       {status === 'ready' && (
         <Card className="overflow-hidden">
-          {visibleEntries.length === 0 ? (
+          {visibleItems.length === 0 ? (
             <div className="p-10 text-center space-y-2">
               <FolderOpen size={24} className="mx-auto text-muted" />
               <p className="text-sm font-medium text-ink">
@@ -540,12 +783,11 @@ export function FolderExplorer({
               <p className="text-xs text-muted">
                 {search.trim()
                   ? 'Try clearing your filter or checking another subfolder.'
-                  : 'Add study PDFs, slides, or subfolders inside this directory on your computer.'}
+                  : 'This folder currently has no files inside it.'}
               </p>
             </div>
           ) : viewMode === 'list' ? (
             <div className="divide-y divide-line">
-              {/* Table header */}
               <div className="hidden sm:grid sm:grid-cols-[minmax(0,1fr)_140px_110px_84px_138px] items-center gap-3 bg-elevated/50 px-4 py-2 text-[11px] font-medium uppercase tracking-wider text-faint">
                 <span>Name</span>
                 <span>Type</span>
@@ -554,23 +796,23 @@ export function FolderExplorer({
                 <span className="text-right">Actions</span>
               </div>
 
-              {visibleEntries.map((entry) => {
-                const isDir = entry.kind === 'directory';
-                const cls = isDir ? null : classifyFileExtension(entry.name);
+              {visibleItems.map((item) => {
+                const isDir = item.kind === 'directory';
+                const cls = isDir ? null : classifyFileExtension(item.name);
                 const EntryIcon = isDir ? Folder : getCategoryIcon(cls!.category);
-                const iconColor = isDir ? '#f59e0b' : cls!.color;
-                const isSelected = selectedName === entry.name;
-                const modifiedLabel = entry.lastModified
-                  ? formatDateShort(new Date(entry.lastModified).toISOString().slice(0, 10))
+                const iconColor = isDir ? (isCloudFolder ? '#38bdf8' : '#f59e0b') : cls!.color;
+                const isSelected = selectedName === item.name;
+                const modifiedLabel = item.lastModified
+                  ? formatDateShort(new Date(item.lastModified).toISOString().slice(0, 10))
                   : '—';
 
                 return (
                   <div
-                    key={`${entry.kind}-${entry.name}`}
-                    onClick={() => setSelectedName(entry.name)}
+                    key={item.id}
+                    onClick={() => setSelectedName(item.name)}
                     onDoubleClick={(e) => {
                       if ((e.target as HTMLElement).closest('button')) return;
-                      void handleOpenEntry(entry);
+                      void handleOpenEntry(item);
                     }}
                     className={cn(
                       'grid grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[minmax(0,1fr)_140px_110px_84px_138px] items-center gap-3 px-4 py-2.5 cursor-pointer select-none transition-colors',
@@ -593,7 +835,7 @@ export function FolderExplorer({
                       >
                         <EntryIcon size={16} />
                       </div>
-                      <span className="truncate text-sm font-medium text-ink">{entry.name}</span>
+                      <span className="truncate text-sm font-medium text-ink">{item.name}</span>
                     </div>
 
                     <span className="hidden sm:inline-block truncate text-xs text-muted">
@@ -605,14 +847,14 @@ export function FolderExplorer({
                     </span>
 
                     <span className="hidden sm:inline-block text-right text-xs text-muted tabular">
-                      {isDir ? '—' : formatFileSize(entry.size) || '0 B'}
+                      {isDir ? '—' : formatFileSize(item.size) || '0 B'}
                     </span>
 
                     <div className="flex items-center justify-end gap-1 shrink-0">
                       <button
                         type="button"
                         className="btn-outline btn-xs gap-1 text-accent border-accent/40"
-                        onClick={() => void handleOpenEntry(entry)}
+                        onClick={() => void handleOpenEntry(item)}
                       >
                         <ExternalLink size={11} />
                         Open
@@ -623,27 +865,33 @@ export function FolderExplorer({
                           <button
                             type="button"
                             className="btn-ghost btn-xs h-7 w-7 p-0 text-muted hover:text-ink"
-                            onClick={() => void openFileEntry(entry, true)}
+                            onClick={() => void openFileItem(item, true)}
                             title="Open with..."
-                            aria-label={`Open ${entry.name} with...`}
+                            aria-label={`Open ${item.name} with...`}
                           >
                             <MoreHorizontal size={14} />
                           </button>
-                          <button
-                            type="button"
-                            className="btn-ghost btn-xs h-7 w-7 p-0 text-muted hover:text-accent"
-                            onClick={() =>
-                              void onPinFile(
-                                entry.handle as FSFileHandle,
-                                { name: entry.name, size: entry.size },
-                                relativeSegments,
-                              )
-                            }
-                            title="Pin to Materials"
-                            aria-label={`Pin ${entry.name} to Materials`}
-                          >
-                            <Pin size={13} />
-                          </button>
+                          {(item.localHandle || (item.driveEntry && onPinCloudFile)) && (
+                            <button
+                              type="button"
+                              className="btn-ghost btn-xs h-7 w-7 p-0 text-muted hover:text-accent"
+                              onClick={() => {
+                                if (item.driveEntry && onPinCloudFile) {
+                                  onPinCloudFile(item.driveEntry);
+                                } else if (item.localHandle) {
+                                  void onPinFile(
+                                    item.localHandle as FSFileHandle,
+                                    { name: item.name, size: item.size },
+                                    relativeSegments,
+                                  );
+                                }
+                              }}
+                              title="Pin to Materials"
+                              aria-label={`Pin ${item.name} to Materials`}
+                            >
+                              <Pin size={13} />
+                            </button>
+                          )}
                         </>
                       )}
                     </div>
@@ -653,20 +901,20 @@ export function FolderExplorer({
             </div>
           ) : (
             <div className="grid gap-3 p-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-              {visibleEntries.map((entry) => {
-                const isDir = entry.kind === 'directory';
-                const cls = isDir ? null : classifyFileExtension(entry.name);
+              {visibleItems.map((item) => {
+                const isDir = item.kind === 'directory';
+                const cls = isDir ? null : classifyFileExtension(item.name);
                 const EntryIcon = isDir ? Folder : getCategoryIcon(cls!.category);
-                const iconColor = isDir ? '#f59e0b' : cls!.color;
-                const isSelected = selectedName === entry.name;
+                const iconColor = isDir ? (isCloudFolder ? '#38bdf8' : '#f59e0b') : cls!.color;
+                const isSelected = selectedName === item.name;
 
                 return (
                   <div
-                    key={`${entry.kind}-${entry.name}`}
-                    onClick={() => setSelectedName(entry.name)}
+                    key={item.id}
+                    onClick={() => setSelectedName(item.name)}
                     onDoubleClick={(e) => {
                       if ((e.target as HTMLElement).closest('button')) return;
-                      void handleOpenEntry(entry);
+                      void handleOpenEntry(item);
                     }}
                     className={cn(
                       'flex flex-col justify-between rounded-lg border p-3 cursor-pointer select-none transition-all',
@@ -688,41 +936,47 @@ export function FolderExplorer({
                             <button
                               type="button"
                               className="btn-ghost btn-xs h-7 w-7 p-0 text-muted hover:text-ink"
-                              onClick={() => void openFileEntry(entry, true)}
+                              onClick={() => void openFileItem(item, true)}
                               title="Open with..."
-                              aria-label={`Open ${entry.name} with...`}
+                              aria-label={`Open ${item.name} with...`}
                             >
                               <MoreHorizontal size={13} />
                             </button>
-                            <button
-                              type="button"
-                              className="btn-ghost btn-xs h-7 w-7 p-0 text-muted hover:text-accent"
-                              onClick={() =>
-                                void onPinFile(
-                                  entry.handle as FSFileHandle,
-                                  { name: entry.name, size: entry.size },
-                                  relativeSegments,
-                                )
-                              }
-                              title="Pin to Materials"
-                              aria-label={`Pin ${entry.name} to Materials`}
-                            >
-                              <Pin size={13} />
-                            </button>
+                            {(item.localHandle || (item.driveEntry && onPinCloudFile)) && (
+                              <button
+                                type="button"
+                                className="btn-ghost btn-xs h-7 w-7 p-0 text-muted hover:text-accent"
+                                onClick={() => {
+                                  if (item.driveEntry && onPinCloudFile) {
+                                    onPinCloudFile(item.driveEntry);
+                                  } else if (item.localHandle) {
+                                    void onPinFile(
+                                      item.localHandle as FSFileHandle,
+                                      { name: item.name, size: item.size },
+                                      relativeSegments,
+                                    );
+                                  }
+                                }}
+                                title="Pin to Materials"
+                                aria-label={`Pin ${item.name} to Materials`}
+                              >
+                                <Pin size={13} />
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>
-                      <p className="truncate text-sm font-medium text-ink" title={entry.name}>
-                        {entry.name}
+                      <p className="truncate text-sm font-medium text-ink" title={item.name}>
+                        {item.name}
                       </p>
                     </div>
 
                     <div className="mt-3 flex items-center justify-between border-t border-line/60 pt-2 text-[11px] text-muted">
-                      <span>{isDir ? 'Folder' : formatFileSize(entry.size) || cls!.label}</span>
+                      <span>{isDir ? 'Folder' : formatFileSize(item.size) || cls!.label}</span>
                       <button
                         type="button"
                         className="font-medium text-accent hover:underline"
-                        onClick={() => void handleOpenEntry(entry)}
+                        onClick={() => void handleOpenEntry(item)}
                       >
                         Open
                       </button>

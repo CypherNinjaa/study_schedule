@@ -93,4 +93,54 @@ describe('mergeAppData', () => {
     expect(log.minutes.study).toBe(60);
     expect(log.minutes.coding).toBe(45);
   });
+
+  it('keeps deleted study materials deleted across devices using tombstones', () => {
+    const laptop = createDefaultData('2026-12-02T10:00:00.000Z');
+    laptop.lastUpdated = '2026-12-02T12:10:00.000Z';
+    laptop.deletedMaterialIds = { mat_1: '2026-12-02T12:10:00.000Z' };
+    laptop.studyMaterials = [
+      {
+        id: 'mat_keep',
+        title: 'Linear Regression PDF',
+        description: '',
+        type: 'pdf',
+        subjectId: null,
+        topicId: null,
+        tags: [],
+        createdAt: '2026-12-02T10:05:00.000Z',
+        lastOpenedAt: null,
+      },
+    ];
+
+    const phone = createDefaultData('2026-12-02T10:00:00.000Z');
+    phone.lastUpdated = '2026-12-02T12:12:00.000Z';
+    phone.studyMaterials = [
+      {
+        id: 'mat_1',
+        title: 'Old Deleted Deck',
+        description: '',
+        type: 'other',
+        subjectId: null,
+        topicId: null,
+        tags: [],
+        createdAt: '2026-12-02T10:02:00.000Z',
+        lastOpenedAt: null,
+      },
+      {
+        id: 'mat_keep',
+        title: 'Linear Regression PDF',
+        description: '',
+        type: 'pdf',
+        subjectId: null,
+        topicId: null,
+        tags: [],
+        createdAt: '2026-12-02T10:05:00.000Z',
+        lastOpenedAt: null,
+      },
+    ];
+
+    const merged = mergeAppData(phone, laptop, '2026-12-02');
+    expect(merged.studyMaterials.map((m) => m.id)).toEqual(['mat_keep']);
+    expect(merged.deletedMaterialIds?.mat_1).toBe('2026-12-02T12:10:00.000Z');
+  });
 });

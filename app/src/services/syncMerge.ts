@@ -117,11 +117,34 @@ export function mergeAppData(local: AppData, remote: AppData, nowDate = todayISO
     notes: mergeById(primary.notes, secondary.notes),
     events: mergeById(primary.events, secondary.events),
     exams: mergeById(primary.exams, secondary.exams),
-    studyMaterials: mergeById(primary.studyMaterials, secondary.studyMaterials),
+    deletedMaterialIds: mergeDeletedIds(primary.deletedMaterialIds, secondary.deletedMaterialIds),
+    studyMaterials: [],
     pomodoroLog: mergeById(primary.pomodoroLog, secondary.pomodoroLog),
     lastUpdated: new Date().toISOString(),
   };
 
+  const deletedMap = merged.deletedMaterialIds ?? {};
+  merged.studyMaterials = mergeById(primary.studyMaterials, secondary.studyMaterials).filter((mat) => {
+    const deletedAt = deletedMap[mat.id];
+    if (!deletedAt) return true;
+    const deletedMs = Date.parse(deletedAt) || 0;
+    return itemTimestamp(mat) > deletedMs;
+  });
+
   runRollup(merged, nowDate);
   return merged;
+}
+
+function mergeDeletedIds(
+  a?: Record<string, string>,
+  b?: Record<string, string>,
+): Record<string, string> | undefined {
+  if (!a && !b) return undefined;
+  const out: Record<string, string> = { ...(b ?? {}) };
+  for (const [id, ts] of Object.entries(a ?? {})) {
+    if (!out[id] || Date.parse(ts) > Date.parse(out[id])) {
+      out[id] = ts;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }

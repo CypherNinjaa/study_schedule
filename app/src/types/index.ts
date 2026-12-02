@@ -508,6 +508,8 @@ export interface AppData {
   events: CalendarEvent[];
   exams: Exam[];
   studyMaterials: StudyMaterial[];
+  /** Tombstones for deleted study materials so multi-device merges preserve deletions */
+  deletedMaterialIds?: Record<string, ISOInstant>;
   pomodoroLog: PomodoroRound[];
   /** Bookshelf reader preferences and categories */
   bookshelfSettings?: import('./bookshelf').BookshelfSettings;

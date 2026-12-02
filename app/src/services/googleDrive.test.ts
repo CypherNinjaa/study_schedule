@@ -5,7 +5,10 @@ import {
   buildDriveMultipartRequest,
   getDriveSession,
   isDriveSessionValid,
+  listDriveFolderEntries,
   loadWorkspaceFromDrive,
+  parseFolderUploadFiles,
+  uploadFolderToDrive,
   type DriveSession,
 } from './googleDrive';
 
@@ -113,5 +116,148 @@ describe('loadWorkspaceFromDrive', () => {
       expect(res.data?.profile.onboarded).toBe(true);
       expect(res.data?.xp.total).toBe(10662);
     }
+  });
+});
+
+describe('folder upload & cloud listing', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function stubSessionWindow(session: DriveSession) {
+    const store = new Map<string, string>([['pos:gdrive-session', JSON.stringify(session)]]);
+    vi.stubGlobal('window', {
+      sessionStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    });
+  }
+
+  it('parses webkitRelativePath subfolders and filters system junk', () => {
+    const mk = (name: string, rel: string, size = 100) => {
+      const f = new File(['x'], name, { type: 'application/pdf' });
+      Object.defineProperty(f, 'webkitRelativePath', { value: rel });
+      Object.defineProperty(f, 'size', { value: size });
+      return f;
+    };
+
+    const parsed = parseFolderUploadFiles([
+      mk('desktop.ini', 'Data Science/desktop.ini', 20),
+      mk('Syllabus.pdf', 'Data Science/Syllabus.pdf', 500),
+      mk('Slides.pptx', 'Data Science/Unit 1/Week 2/Slides.pptx', 900),
+    ]);
+
+    expect(parsed.rootFolderName).toBe('Data Science');
+    expect(parsed.items).toHaveLength(2);
+    expect(parsed.totalSize).toBe(1400);
+    expect(parsed.items[0].subDirs).toEqual([]);
+    expect(parsed.items[1].subDirs).toEqual(['Unit 1', 'Week 2']);
+    expect(parsed.items[1].fileName).toBe('Slides.pptx');
+  });
+
+  it('creates nested Drive folders once and uploads each file into its parent folder', async () => {
+    stubSessionWindow({ accessToken: 'ya29.folder', expiresAt: Date.now() + 3600_000 });
+
+    let seq = 1;
+    const createdFolders: { name: string; parent: string; id: string }[] = [];
+    const uploadedParents: string[] = [];
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(input);
+      const method = init?.method || 'GET';
+      if (u.includes('StudyOS%20Materials')) {
+        return new Response(JSON.stringify({ files: [{ id: 'studyos-root', name: 'StudyOS Materials' }] }), {
+          status: 200,
+        });
+      }
+      if (u.includes('/drive/v3/files?q=')) {
+        return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      }
+      if (u.endsWith('/drive/v3/files?fields=id') && method === 'POST') {
+        const meta = JSON.parse(String(init?.body || '{}')) as { name: string; parents: string[] };
+        const id = `dir-${seq++}`;
+        createdFolders.push({ name: meta.name, parent: meta.parents[0], id });
+        return new Response(JSON.stringify({ id }), { status: 200 });
+      }
+      if (u.includes('/upload/drive/v3/files?uploadType=multipart') && init?.body) {
+        const bodyText = await (init.body as Blob).text();
+        uploadedParents.push(bodyText);
+        return new Response(JSON.stringify({ id: `file-${seq++}` }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const mk = (name: string, rel: string) => {
+      const f = new File(['hello'], name, { type: 'text/plain' });
+      Object.defineProperty(f, 'webkitRelativePath', { value: rel });
+      return f;
+    };
+
+    const progressEvents: number[] = [];
+    const result = await uploadFolderToDrive(
+      [
+        mk('Syllabus.txt', 'ML Notes/Syllabus.txt'),
+        mk('Deck1.txt', 'ML Notes/Unit 1/Deck1.txt'),
+        mk('Deck2.txt', 'ML Notes/Unit 1/Deck2.txt'),
+      ],
+      { onProgress: (p) => progressEvents.push(p.pct) },
+    );
+
+    expect(result.name).toBe('ML Notes');
+    expect(result.fileCount).toBe(3);
+    // Created `ML Notes` under `studyos-root`, and `Unit 1` under `ML Notes` (cached for Deck2!)
+    expect(createdFolders.map((f) => f.name)).toEqual(['ML Notes', 'Unit 1']);
+    expect(progressEvents).toEqual([33, 67, 100]);
+    expect(uploadedParents).toHaveLength(3);
+  });
+
+  it('lists Drive folder entries separating subdirectories and files', async () => {
+    stubSessionWindow({ accessToken: 'ya29.list', expiresAt: Date.now() + 3600_000 });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            files: [
+              {
+                id: 'sub-1',
+                name: 'Unit 1',
+                mimeType: 'application/vnd.google-apps.folder',
+                modifiedTime: '2026-12-02T10:00:00.000Z',
+              },
+              {
+                id: 'f-1',
+                name: 'Notes.pdf',
+                mimeType: 'application/pdf',
+                size: '2048',
+                modifiedTime: '2026-12-02T11:00:00.000Z',
+                webViewLink: 'https://drive.google.com/file/d/f-1/view',
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      ),
+    );
+
+    const listed = await listDriveFolderEntries('root-folder-id');
+    expect(listed.status).toBe('ok');
+    expect(listed.entries).toHaveLength(2);
+    expect(listed.entries[0]).toMatchObject({ id: 'sub-1', name: 'Unit 1', kind: 'directory' });
+    expect(listed.entries[1]).toMatchObject({
+      id: 'f-1',
+      name: 'Notes.pdf',
+      kind: 'file',
+      size: 2048,
+    });
   });
 });

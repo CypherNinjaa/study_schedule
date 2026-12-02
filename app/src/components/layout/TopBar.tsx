@@ -20,8 +20,8 @@ import { useFeedbackStore } from '@/store/useFeedbackStore';
 import {
   getDriveServerSnapshot,
   getDriveStateSnapshot,
-  saveWorkspaceToDrive,
   subscribeDriveState,
+  syncWorkspaceWithDrive,
 } from '@/services/googleDrive';
 import { toggleThemeWithTransition } from '@/utils/themeTransition';
 import { NAV } from './nav';
@@ -60,12 +60,24 @@ function SaveIndicator() {
       await syncNow('auto');
     }
     if (hasDrive && data) {
-      const res = await saveWorkspaceToDrive(data);
+      const res = await syncWorkspaceWithDrive({
+        getData: () => useDataStore.getState().data,
+        applyRemote: (remote) => useDataStore.getState().applyDriveWorkspace(remote),
+        mode: 'auto',
+      });
       if (res.ok) {
         toast({
           kind: 'success',
-          title: 'Synced to Google Drive',
-          message: 'Updated productivity-data.json in "StudyOS Materials".',
+          title:
+            res.action === 'pulled'
+              ? 'Updated from Google Drive'
+              : res.action === 'merged'
+                ? 'Merged local & Google Drive'
+                : 'Synced to Google Drive',
+          message:
+            res.action === 'pulled'
+              ? 'Loaded latest changes from your other device.'
+              : 'Google Drive productivity-data.json is up to date.',
         });
       } else {
         toast({ kind: 'error', title: 'Google Drive sync failed', message: res.error });

@@ -1071,6 +1071,13 @@ export function deleteMaterial(id: string): void {
   mutate((d) => {
     d.studyMaterials = d.studyMaterials || [];
     d.studyMaterials = d.studyMaterials.filter((m) => m.id !== id);
+    const nextDeleted = { ...(d.deletedMaterialIds ?? {}), [id]: new Date().toISOString() };
+    const entries = Object.entries(nextDeleted);
+    // Keep the tombstone map bounded to the most recent 500 deletions.
+    d.deletedMaterialIds =
+      entries.length > 500
+        ? Object.fromEntries(entries.sort((a, b) => b[1].localeCompare(a[1])).slice(0, 500))
+        : nextDeleted;
   });
 }
 

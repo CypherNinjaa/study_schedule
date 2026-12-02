@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import type { MaterialType, StudyMaterial } from '@/types';
 import { addMaterial, deleteMaterial, recordMaterialOpened, updateMaterial } from '@/store/actions';
+import { useDataStore } from '@/store/useDataStore';
 import { useData } from '@/hooks/useMetrics';
 import { useFeedbackStore } from '@/store/useFeedbackStore';
 import { Card, PageHeader, StatCard } from '@/components/ui/Primitives';
@@ -59,7 +60,11 @@ import {
   getDriveSession,
   isGoogleDriveConfigured,
   openDriveFile,
+  saveWorkspaceToDrive,
+  trashDriveFile,
   uploadFileToDrive,
+  uploadFolderToDrive,
+  type DriveFolderEntry,
   type DriveSession,
 } from '@/services/googleDrive';
 
@@ -75,6 +80,7 @@ const TYPE_CONFIG: Record<MaterialType, { label: string; icon: typeof FileText; 
 
 function getMaterialBadgeLabel(m: StudyMaterial): string {
   if (m.type === 'folder') {
+    if (m.cloudProvider === 'gdrive' || m.driveFileId) return 'Cloud Folder';
     return m.fileHandleKey ? 'Linked Folder' : 'Folder Path';
   }
   return (TYPE_CONFIG[m.type] || TYPE_CONFIG.other).label;
@@ -295,6 +301,32 @@ export function Materials() {
     [toast],
   );
 
+  const handlePinCloudFile = useCallback(
+    (folderMat: StudyMaterial, entry: DriveFolderEntry) => {
+      const cls = classifyFileExtension(entry.name);
+      addMaterial({
+        title: stripFileExtension(entry.name) || entry.name,
+        description: `Pinned from ${folderMat.title}`,
+        type: cls.materialType,
+        subjectId: folderMat.subjectId,
+        topicId: null,
+        tags: [...folderMat.tags],
+        cloudProvider: 'gdrive',
+        driveFileId: entry.id,
+        driveWebViewLink: entry.webViewLink,
+        fileName: entry.name,
+        fileSize: entry.size,
+        mimeType: entry.mimeType,
+      });
+      toast({
+        kind: 'success',
+        title: 'Pinned to Materials',
+        message: entry.name,
+      });
+    },
+    [toast],
+  );
+
   const handleCopy = (m: StudyMaterial) => {
     const text = m.url || m.filePath || m.fileName || m.title;
     if (!text) return;
@@ -305,17 +337,24 @@ export function Materials() {
   const handleDelete = (m: StudyMaterial) => {
     confirmAction({
       title: 'Remove material?',
-      message: `"${m.title}" will be removed from your study library. The actual file on your computer will not be deleted.`,
+      message: `"${m.title}" will be removed from your study library and synced across devices.${m.driveFileId ? ' Its copy in Google Drive will also be moved to Trash.' : ''}`,
       confirmLabel: 'Remove',
       danger: true,
       onConfirm: async () => {
         if (m.fileHandleKey) {
           await deleteMaterialHandle(m.fileHandleKey);
         }
+        if (m.driveFileId) {
+          void trashDriveFile(m.driveFileId);
+        }
         if (activeFolderId === m.id) {
           setActiveFolderId(null);
         }
         deleteMaterial(m.id);
+        const latest = useDataStore.getState().data;
+        if (latest && getDriveSession()) {
+          void saveWorkspaceToDrive(latest);
+        }
       },
     });
   };
@@ -377,6 +416,7 @@ export function Materials() {
           onPinFile={(fileHandle, fileMeta, rel) =>
             handlePinNestedFile(activeFolder, fileHandle, fileMeta, rel)
           }
+          onPinCloudFile={(entry) => handlePinCloudFile(activeFolder, entry)}
           onLinkFolder={handleLinkFolderForMaterial}
         />
       ) : (
@@ -853,6 +893,7 @@ function MaterialDialog({
   const data = useData();
   const toast = useFeedbackStore((s) => s.toast);
   const driveFileInputRef = useRef<HTMLInputElement>(null);
+  const driveFolderInputRef = useRef<HTMLInputElement>(null);
 
   const [inputMode, setInputMode] = useState<ResourceInputMode>(() => inferInitialMode(material));
 
@@ -875,11 +916,13 @@ function MaterialDialog({
   const [mimeType, setMimeType] = useState<string | undefined>(material?.mimeType);
   const [driveUploading, setDriveUploading] = useState(false);
   const [driveProgress, setDriveProgress] = useState(0);
+  const [driveUploadLabel, setDriveUploadLabel] = useState('');
 
   const handleUploadToDrive = async (file: File | undefined) => {
     if (!file) return;
     setDriveUploading(true);
     setDriveProgress(5);
+    setDriveUploadLabel(`Uploading ${file.name} to "StudyOS Materials"...`);
     try {
       const uploaded = await uploadFileToDrive(file, {
         onProgress: (pct) => setDriveProgress(pct),
@@ -906,6 +949,44 @@ function MaterialDialog({
       });
     } finally {
       setDriveUploading(false);
+      setDriveUploadLabel('');
+    }
+  };
+
+  const handleUploadFolderToDrive = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setDriveUploading(true);
+    setDriveProgress(4);
+    setDriveUploadLabel(`Preparing folder (${fileList.length} files)...`);
+    try {
+      const uploaded = await uploadFolderToDrive(Array.from(fileList), {
+        onProgress: ({ current, total, pct, fileName: currentFile }) => {
+          setDriveProgress(pct);
+          setDriveUploadLabel(`Uploading ${current}/${total}: ${currentFile}`);
+        },
+      });
+      onDriveConnected?.(getDriveSession());
+      setDriveFileId(uploaded.id);
+      setDriveWebViewLink(uploaded.webViewLink);
+      setMimeType('application/vnd.google-apps.folder');
+      setFileName(uploaded.name);
+      setFileSize(uploaded.totalSize);
+      setType('folder');
+      if (!title) setTitle(uploaded.name);
+      toast({
+        kind: 'success',
+        title: `Folder "${uploaded.name}" uploaded`,
+        message: `${uploaded.fileCount} files synced to Google Drive ("StudyOS Materials").`,
+      });
+    } catch (err) {
+      toast({
+        kind: 'error',
+        title: 'Google Drive folder upload failed',
+        message: err instanceof Error ? err.message : 'Unable to upload folder.',
+      });
+    } finally {
+      setDriveUploading(false);
+      setDriveUploadLabel('');
     }
   };
 
@@ -1099,30 +1180,52 @@ function MaterialDialog({
                 e.target.value = '';
               }}
             />
-            <div className="flex items-center justify-between gap-2">
+            <input
+              ref={driveFolderInputRef}
+              type="file"
+              multiple
+              {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+              className="hidden"
+              onChange={(e) => {
+                void handleUploadFolderToDrive(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-ink">
                 <Cloud size={14} className="text-sky-400" /> Upload to Google Drive
               </span>
-              <button
-                type="button"
-                disabled={driveUploading || !isGoogleDriveConfigured()}
-                className="btn-outline btn-xs gap-1.5 text-sky-400 border-sky-500/40"
-                onClick={() => driveFileInputRef.current?.click()}
-              >
-                {driveUploading ? (
-                  <Loader2 size={13} className="animate-spin" />
-                ) : (
-                  <Upload size={13} />
-                )}
-                {driveFileId ? 'Replace file' : 'Choose & upload'}
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={driveUploading || !isGoogleDriveConfigured()}
+                  className="btn-outline btn-xs gap-1.5 text-sky-400 border-sky-500/40"
+                  onClick={() => driveFileInputRef.current?.click()}
+                >
+                  {driveUploading ? (
+                    <Loader2 size={13} className="animate-spin" />
+                  ) : (
+                    <Upload size={13} />
+                  )}
+                  Upload file
+                </button>
+                <button
+                  type="button"
+                  disabled={driveUploading || !isGoogleDriveConfigured()}
+                  className="btn-outline btn-xs gap-1.5 text-amber-400 border-amber-500/40"
+                  onClick={() => driveFolderInputRef.current?.click()}
+                >
+                  <Folder size={13} />
+                  Upload folder
+                </button>
+              </div>
             </div>
 
             {driveUploading && (
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11px] text-muted">
-                  <span>Uploading to &ldquo;StudyOS Materials&rdquo;...</span>
-                  <span className="tabular">{driveProgress}%</span>
+                  <span className="truncate">{driveUploadLabel || 'Uploading to "StudyOS Materials"...'}</span>
+                  <span className="tabular shrink-0">{driveProgress}%</span>
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-elevated">
                   <div

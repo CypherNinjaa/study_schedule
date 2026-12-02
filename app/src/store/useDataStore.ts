@@ -5,7 +5,12 @@ import { createDefaultData } from '@/data/defaults';
 import { runRollup, type RollupResult } from '@/services/rollup';
 import { todayISO } from '@/utils/date';
 import * as fs from '@/services/fileStorage';
-import { getDriveSession, saveWorkspaceToDrive, scheduleDriveWorkspaceSync } from '@/services/googleDrive';
+import {
+  getDriveSession,
+  markDriveLocalDirty,
+  saveWorkspaceToDrive,
+  scheduleDriveWorkspaceSync,
+} from '@/services/googleDrive';
 import { useFeedbackStore } from './useFeedbackStore';
 import { registerSyncDataBridge, useSyncStore } from './useSyncStore';
 
@@ -178,6 +183,7 @@ export const useDataStore = create<DataState>((set, get) => {
         draft.lastUpdated = new Date().toISOString();
       }
 
+      markDriveLocalDirty();
       set({ data: draft, saveState: 'dirty' });
       if (result) announce(result, opts.silent ?? false);
       scheduleSave();
@@ -203,7 +209,6 @@ export const useDataStore = create<DataState>((set, get) => {
             set({ saveState: 'saved', lastSavedAt: new Date().toISOString(), saveError: null });
             useSyncStore.getState().scheduleAutoPush();
             scheduleDriveWorkspaceSync(() => get().data);
-            scheduleDriveWorkspaceSync(() => get().data);
           } else if (res.status === 'denied' || res.status === 'no-file') {
             set({ saveState: 'disconnected', saveError: res.message ?? null });
           } else {
@@ -221,7 +226,6 @@ export const useDataStore = create<DataState>((set, get) => {
         await fs.saveLocalMirror(data);
         set({ saveState: 'saved', lastSavedAt: new Date().toISOString(), saveError: null });
         useSyncStore.getState().scheduleAutoPush();
-        scheduleDriveWorkspaceSync(() => get().data);
         scheduleDriveWorkspaceSync(() => get().data);
       });
 

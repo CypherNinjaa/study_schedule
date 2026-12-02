@@ -1,5 +1,6 @@
 import type { AppData } from '@/types';
 import { parseJSON, serialize, validateAndMigrate } from './schema';
+import { mergeAppData } from './syncMerge';
 
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 export const STUDYOS_FOLDER_NAME = 'StudyOS Materials';
@@ -586,6 +587,13 @@ export async function loadWorkspaceFromDrive(
   }
 }
 
+let lastKnownRemoteModifiedTime: string | null = null;
+let localDirtySinceSync = false;
+
+export function markDriveLocalDirty(): void {
+  localDirtySinceSync = true;
+}
+
 export async function saveWorkspaceToDrive(
   data: AppData,
 ): Promise<{ ok: true; fileId: string } | { ok: false; error: string }> {
@@ -600,7 +608,7 @@ export async function saveWorkspaceToDrive(
 
     if (existingFileId) {
       const res = await fetch(
-        `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingFileId)}?uploadType=media&fields=id`,
+        `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingFileId)}?uploadType=media&fields=id,modifiedTime`,
         {
           method: 'PATCH',
           headers: {
@@ -619,6 +627,13 @@ export async function saveWorkspaceToDrive(
         updateDriveSnapshot({ syncStatus: 'error', error: errMsg });
         return { ok: false, error: errMsg };
       }
+      try {
+        const updated = (await res.json()) as { id?: string; modifiedTime?: string };
+        if (updated.modifiedTime) lastKnownRemoteModifiedTime = updated.modifiedTime;
+      } catch {
+        /* ignore optional body */
+      }
+      localDirtySinceSync = false;
       updateDriveSnapshot({
         syncStatus: 'synced',
         lastSyncedAt: new Date().toISOString(),
@@ -637,7 +652,7 @@ export async function saveWorkspaceToDrive(
       blob,
     );
     const res = await fetch(
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime',
       {
         method: 'POST',
         headers: {
@@ -656,7 +671,9 @@ export async function saveWorkspaceToDrive(
       updateDriveSnapshot({ syncStatus: 'error', error: errMsg });
       return { ok: false, error: errMsg };
     }
-    const created = (await res.json()) as { id: string };
+    const created = (await res.json()) as { id: string; modifiedTime?: string };
+    if (created.modifiedTime) lastKnownRemoteModifiedTime = created.modifiedTime;
+    localDirtySinceSync = false;
     const latest = getDriveSession();
     if (latest && latest.accessToken === session.accessToken) {
       saveDriveSession({ ...latest, folderId, dataFileId: created.id });
@@ -686,5 +703,456 @@ export function scheduleDriveWorkspaceSync(getData: () => AppData | null): void 
     if (latest && getDriveSession()) {
       void saveWorkspaceToDrive(latest);
     }
-  }, 5000);
+  }, 2000);
+}
+
+/* ---------------------------------------------------------------- */
+/* Google Drive Folder Upload, Listing & Trash                      */
+/* ---------------------------------------------------------------- */
+
+const IGNORED_UPLOAD_FILES = new Set(['desktop.ini', '.ds_store', 'thumbs.db']);
+
+export interface ParsedFolderUploadItem {
+  file: File;
+  subDirs: string[];
+  fileName: string;
+  relativePath: string;
+}
+
+export interface ParsedFolderUpload {
+  rootFolderName: string;
+  items: ParsedFolderUploadItem[];
+  totalSize: number;
+}
+
+export function parseFolderUploadFiles(files: File[]): ParsedFolderUpload {
+  let rootFolderName = '';
+  let totalSize = 0;
+  const items: ParsedFolderUploadItem[] = [];
+
+  for (const file of files) {
+    const baseName = file.name.trim();
+    if (!baseName || IGNORED_UPLOAD_FILES.has(baseName.toLowerCase())) continue;
+
+    const rel = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || baseName).replace(
+      /\\/g,
+      '/',
+    );
+    const parts = rel.split('/').filter(Boolean);
+    if (parts.length >= 2) {
+      if (!rootFolderName) rootFolderName = parts[0];
+      const subDirs = parts.slice(1, -1);
+      const fileName = parts[parts.length - 1];
+      items.push({ file, subDirs, fileName, relativePath: parts.join('/') });
+    } else {
+      items.push({ file, subDirs: [], fileName: baseName, relativePath: baseName });
+    }
+    totalSize += file.size || 0;
+  }
+
+  return {
+    rootFolderName: rootFolderName || 'Study Folder',
+    items,
+    totalSize,
+  };
+}
+
+async function createOrFindDriveFolder(
+  token: string,
+  name: string,
+  parentId: string,
+): Promise<string> {
+  const escapedName = name.replace(/'/g, "\\'");
+  const q = encodeURIComponent(
+    `name = '${escapedName}' and '${parentId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+  );
+  const findRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=3`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+  if (findRes.status === 401) {
+    saveDriveSession(null);
+    throw new Error('Google Drive authorization expired. Please reconnect and try again.');
+  }
+  if (findRes.ok) {
+    const found = (await findRes.json()) as { files?: { id: string }[] };
+    if (found.files?.[0]?.id) return found.files[0].id;
+  }
+
+  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name,
+      mimeType: 'application/vnd.google-apps.folder',
+      parents: [parentId],
+    }),
+  });
+  if (!createRes.ok) {
+    throw new Error(`Failed to create folder "${name}" in Google Drive.`);
+  }
+  const created = (await createRes.json()) as { id: string };
+  return created.id;
+}
+
+export interface DriveUploadedFolder {
+  id: string;
+  name: string;
+  webViewLink: string;
+  fileCount: number;
+  totalSize: number;
+}
+
+export async function uploadFolderToDrive(
+  files: File[],
+  opts?: {
+    onProgress?: (p: { current: number; total: number; pct: number; fileName: string }) => void;
+  },
+): Promise<DriveUploadedFolder> {
+  const parsed = parseFolderUploadFiles(files);
+  if (parsed.items.length === 0) {
+    throw new Error('Selected folder does not contain any uploadable files.');
+  }
+
+  const session = await getValidDriveSession();
+  const studyOsFolderId = await ensureStudyOSFolder(session.accessToken);
+  const rootFolderId = await createOrFindDriveFolder(
+    session.accessToken,
+    parsed.rootFolderName,
+    studyOsFolderId,
+  );
+
+  const folderIdCache = new Map<string, string>([['', rootFolderId]]);
+  const ensureNestedPath = async (subDirs: string[]): Promise<string> => {
+    let curKey = '';
+    let parentId = rootFolderId;
+    for (const dirName of subDirs) {
+      const nextKey = curKey ? `${curKey}/${dirName}` : dirName;
+      const cached = folderIdCache.get(nextKey);
+      if (cached) {
+        parentId = cached;
+      } else {
+        parentId = await createOrFindDriveFolder(session.accessToken, dirName, parentId);
+        folderIdCache.set(nextKey, parentId);
+      }
+      curKey = nextKey;
+    }
+    return parentId;
+  };
+
+  const total = parsed.items.length;
+  for (let i = 0; i < total; i++) {
+    const item = parsed.items[i];
+    const targetParentId = await ensureNestedPath(item.subDirs);
+    const { body, contentType } = buildDriveMultipartRequest(
+      { name: item.fileName, parents: [targetParentId] },
+      item.file,
+    );
+    const res = await fetch(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.accessToken}`,
+          'Content-Type': contentType,
+        },
+        body,
+      },
+    );
+    if (res.status === 401) {
+      saveDriveSession(null);
+      throw new Error('Google Drive authorization expired during folder upload.');
+    }
+    if (!res.ok) {
+      throw new Error(`Failed uploading "${item.fileName}" (${res.status}).`);
+    }
+    opts?.onProgress?.({
+      current: i + 1,
+      total,
+      pct: Math.round(((i + 1) / total) * 100),
+      fileName: item.fileName,
+    });
+  }
+
+  return {
+    id: rootFolderId,
+    name: parsed.rootFolderName,
+    webViewLink: `https://drive.google.com/drive/folders/${rootFolderId}`,
+    fileCount: total,
+    totalSize: parsed.totalSize,
+  };
+}
+
+export interface DriveFolderEntry {
+  id: string;
+  name: string;
+  kind: 'file' | 'directory';
+  size?: number;
+  lastModified?: number;
+  mimeType?: string;
+  webViewLink?: string;
+}
+
+export async function listDriveFolderEntries(folderId: string): Promise<{
+  status: 'ok' | 'auth-required' | 'error';
+  entries: DriveFolderEntry[];
+  error?: string;
+}> {
+  const session = getDriveSession();
+  if (!session) {
+    return { status: 'auth-required', entries: [] };
+  }
+
+  try {
+    const q = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,mimeType,size,modifiedTime,webViewLink)&pageSize=200`,
+      { headers: { Authorization: `Bearer ${session.accessToken}` } },
+    );
+    if (res.status === 401) {
+      saveDriveSession(null);
+      return { status: 'auth-required', entries: [] };
+    }
+    if (!res.ok) {
+      return { status: 'error', entries: [], error: `Google Drive error (${res.status})` };
+    }
+    const payload = (await res.json()) as {
+      files?: {
+        id: string;
+        name: string;
+        mimeType?: string;
+        size?: string | number;
+        modifiedTime?: string;
+        webViewLink?: string;
+      }[];
+    };
+    const entries: DriveFolderEntry[] = (payload.files ?? []).map((f) => {
+      const isDir = f.mimeType === 'application/vnd.google-apps.folder';
+      return {
+        id: f.id,
+        name: f.name,
+        kind: isDir ? 'directory' : 'file',
+        size: !isDir && f.size !== undefined ? Number(f.size) : undefined,
+        lastModified: f.modifiedTime ? Date.parse(f.modifiedTime) || undefined : undefined,
+        mimeType: f.mimeType,
+        webViewLink:
+          f.webViewLink ||
+          (isDir
+            ? `https://drive.google.com/drive/folders/${f.id}`
+            : `https://drive.google.com/file/d/${f.id}/view`),
+      };
+    });
+    return { status: 'ok', entries };
+  } catch (err) {
+    return {
+      status: 'error',
+      entries: [],
+      error: err instanceof Error ? err.message : 'Could not list Google Drive folder.',
+    };
+  }
+}
+
+export async function trashDriveFile(fileId: string): Promise<boolean> {
+  const session = getDriveSession();
+  if (!session) return false;
+  try {
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${session.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ trashed: true }),
+      },
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/* ---------------------------------------------------------------- */
+/* Two-way Cross-Device Google Drive Workspace Sync                 */
+/* ---------------------------------------------------------------- */
+
+let driveSyncInFlight: Promise<{
+  ok: boolean;
+  action?: 'pushed' | 'pulled' | 'merged' | 'noop';
+  error?: string;
+}> | null = null;
+
+async function fetchRemoteDataMeta(
+  token: string,
+  folderId: string,
+): Promise<{ fileId: string; modifiedTime: string | null } | null> {
+  const fileId = await findDriveDataFile(token, folderId, true);
+  if (!fileId) return null;
+  try {
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,modifiedTime`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    if (!res.ok) return { fileId, modifiedTime: null };
+    const meta = (await res.json()) as { id?: string; modifiedTime?: string };
+    return { fileId, modifiedTime: meta.modifiedTime ?? null };
+  } catch {
+    return { fileId, modifiedTime: null };
+  }
+}
+
+export function syncWorkspaceWithDrive(opts: {
+  getData: () => AppData | null;
+  applyRemote: (d: AppData) => Promise<void>;
+  mode?: 'auto' | 'push' | 'pull';
+  silent?: boolean;
+}): Promise<{
+  ok: boolean;
+  action?: 'pushed' | 'pulled' | 'merged' | 'noop';
+  error?: string;
+}> {
+  if (driveSyncInFlight) return driveSyncInFlight;
+
+  driveSyncInFlight = (async () => {
+    const session = getDriveSession();
+    if (!session) return { ok: false, error: 'Google Drive is not connected.' };
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { ok: false, error: 'Offline' };
+    }
+
+    const mode = opts.mode ?? 'auto';
+    const localData = opts.getData();
+    if (!localData) return { ok: true, action: 'noop' as const };
+
+    if (!opts.silent || localDirtySinceSync) {
+      updateDriveSnapshot({ syncStatus: 'syncing', error: null });
+    }
+
+    try {
+      const folderId = await ensureStudyOSFolder(session.accessToken);
+      const remoteMeta = await fetchRemoteDataMeta(session.accessToken, folderId);
+
+      if (!remoteMeta) {
+        if (mode === 'pull') {
+          updateDriveSnapshot({ syncStatus: 'synced', error: null });
+          return { ok: true, action: 'noop' as const };
+        }
+        const pushed = await saveWorkspaceToDrive(localData);
+        return pushed.ok
+          ? { ok: true, action: 'pushed' as const }
+          : { ok: false, error: pushed.error };
+      }
+
+      const remoteChanged =
+        remoteMeta.modifiedTime !== null &&
+        remoteMeta.modifiedTime !== lastKnownRemoteModifiedTime;
+
+      if (mode !== 'push' && (remoteChanged || mode === 'pull')) {
+        const loaded = await loadWorkspaceFromDrive(session);
+        if (!loaded.ok) {
+          updateDriveSnapshot({ syncStatus: 'error', error: loaded.error });
+          return { ok: false, error: loaded.error };
+        }
+        if (remoteMeta.modifiedTime) {
+          lastKnownRemoteModifiedTime = remoteMeta.modifiedTime;
+        }
+
+        if (loaded.data) {
+          const localMs = Date.parse(localData.lastUpdated) || 0;
+          const remoteMs = Date.parse(loaded.data.lastUpdated) || 0;
+
+          if (mode === 'pull' || (!localDirtySinceSync && remoteMs > localMs)) {
+            await opts.applyRemote(loaded.data);
+            localDirtySinceSync = false;
+            updateDriveSnapshot({
+              syncStatus: 'synced',
+              lastSyncedAt: new Date().toISOString(),
+              error: null,
+            });
+            return { ok: true, action: 'pulled' as const };
+          }
+
+          if (localDirtySinceSync && remoteMs > localMs) {
+            const merged = mergeAppData(localData, loaded.data);
+            await opts.applyRemote(merged);
+            const pushed = await saveWorkspaceToDrive(merged);
+            return pushed.ok
+              ? { ok: true, action: 'merged' as const }
+              : { ok: false, error: pushed.error };
+          }
+        }
+      }
+
+      if (localDirtySinceSync || mode === 'push') {
+        const pushed = await saveWorkspaceToDrive(localData);
+        return pushed.ok
+          ? { ok: true, action: 'pushed' as const }
+          : { ok: false, error: pushed.error };
+      }
+
+      updateDriveSnapshot({
+        syncStatus: 'synced',
+        lastSyncedAt: currentSnapshot.lastSyncedAt ?? new Date().toISOString(),
+        error: null,
+      });
+      return { ok: true, action: 'noop' as const };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Drive sync failed.';
+      updateDriveSnapshot({ syncStatus: 'error', error: msg });
+      return { ok: false, error: msg };
+    }
+  })().finally(() => {
+    driveSyncInFlight = null;
+  });
+
+  return driveSyncInFlight;
+}
+
+export function startDriveAutoSync(
+  getData: () => AppData | null,
+  applyRemote: (d: AppData) => Promise<void>,
+): () => void {
+  let lastFocusCheck = 0;
+  const runSilent = () => {
+    if (!getDriveSession()) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    void syncWorkspaceWithDrive({ getData, applyRemote, mode: 'auto', silent: true });
+  };
+
+  const onVisibleOrFocus = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (now - lastFocusCheck < 3000) return;
+    lastFocusCheck = now;
+    runSilent();
+  };
+
+  // Run an initial check on startup if already connected, then poll every 15s while visible.
+  runSilent();
+  const interval = setInterval(() => {
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      runSilent();
+    }
+  }, 15_000);
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', onVisibleOrFocus);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibleOrFocus);
+  }
+
+  return () => {
+    clearInterval(interval);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', onVisibleOrFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibleOrFocus);
+    }
+  };
 }

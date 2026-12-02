@@ -79,6 +79,13 @@ export function validateAndMigrate(raw: unknown): ValidationResult {
     events: arr(raw.events),
     exams: arr(raw.exams),
     studyMaterials: arr(raw.studyMaterials),
+    deletedMaterialIds: isObj(raw.deletedMaterialIds)
+      ? (Object.fromEntries(
+          Object.entries(raw.deletedMaterialIds).filter(
+            ([k, v]) => typeof k === 'string' && typeof v === 'string',
+          ),
+        ) as Record<string, string>)
+      : undefined,
     pomodoroLog: arr(raw.pomodoroLog),
     lastUpdated: typeof raw.lastUpdated === 'string' ? raw.lastUpdated : new Date().toISOString(),
   };
