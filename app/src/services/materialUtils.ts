@@ -470,3 +470,188 @@ export function sortFolderEntries<
     return compareNames(a.name, b.name);
   });
 }
+
+/* ---------------------------------------------------------------- */
+/* In-App Same-Domain File Viewer Helpers                           */
+/* ---------------------------------------------------------------- */
+
+export type GoogleDriveLinkKind = 'file' | 'docs' | 'sheets' | 'slides';
+
+export interface GoogleDriveUrlInfo {
+  fileId: string;
+  kind: GoogleDriveLinkKind;
+}
+
+export function extractGoogleDriveUrlInfo(rawUrl: string): GoogleDriveUrlInfo | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const path = parsed.pathname;
+
+  if (host === 'drive.google.com') {
+    if (/\/folders\//i.test(path)) return null;
+
+    const filePathMatch = path.match(/\/file\/d\/([a-zA-Z0-9_-]{10,})/);
+    if (filePathMatch?.[1]) {
+      return { fileId: filePathMatch[1], kind: 'file' };
+    }
+
+    if (/^(?:\/u\/\d+)?\/(?:open|uc)\/?$/i.test(path)) {
+      const idParam = parsed.searchParams.get('id')?.trim();
+      if (idParam && /^[a-zA-Z0-9_-]{10,}$/.test(idParam)) {
+        return { fileId: idParam, kind: 'file' };
+      }
+    }
+    return null;
+  }
+
+  if (host === 'docs.google.com') {
+    const docMatch = path.match(
+      /^\/(document|presentation|spreadsheets)\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]{10,})/,
+    );
+    if (!docMatch?.[2]) return null;
+    const kindMap: Record<string, GoogleDriveLinkKind> = {
+      document: 'docs',
+      presentation: 'slides',
+      spreadsheets: 'sheets',
+    };
+    return {
+      fileId: docMatch[2],
+      kind: kindMap[docMatch[1]] ?? 'file',
+    };
+  }
+
+  return null;
+}
+
+export type MaterialViewerMode =
+  | 'pdf'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'epub'
+  | 'text'
+  | 'office'
+  | 'unsupported';
+
+const GOOGLE_APPS_MIMES = new Set([
+  'application/vnd.google-apps.document',
+  'application/vnd.google-apps.presentation',
+  'application/vnd.google-apps.spreadsheet',
+  'application/vnd.google-apps.drawing',
+]);
+
+const OFFICE_MIMES = new Set([
+  'application/msword',
+  'application/vnd.ms-excel',
+  'application/vnd.ms-powerpoint',
+  'application/rtf',
+  'text/rtf',
+  'application/vnd.oasis.opendocument.text',
+  'application/vnd.oasis.opendocument.spreadsheet',
+  'application/vnd.oasis.opendocument.presentation',
+]);
+
+export function resolveViewerMode(fileName: string, mimeType?: string): MaterialViewerMode {
+  const mime = (mimeType ?? '').split(';')[0].trim().toLowerCase();
+  const ext = getFileExtension(fileName);
+
+  if (GOOGLE_APPS_MIMES.has(mime)) return 'office';
+  if (mime === 'application/pdf' || ext === 'pdf') return 'pdf';
+  if (mime === 'application/epub+zip' || ext === 'epub') return 'epub';
+  if (mime.startsWith('image/') || IMAGE_EXTS.has(ext)) return 'image';
+
+  if (
+    BROWSER_VIDEO_EXTS.has(ext) ||
+    ext === 'mov' ||
+    mime === 'video/mp4' ||
+    mime === 'video/webm' ||
+    mime === 'video/ogg' ||
+    mime === 'video/quicktime'
+  ) {
+    return 'video';
+  }
+  if (DESKTOP_VIDEO_EXTS.has(ext)) return 'unsupported';
+
+  if (mime.startsWith('audio/') || AUDIO_EXTS.has(ext)) return 'audio';
+
+  if (
+    PRESENTATION_EXTS.has(ext) ||
+    DOCUMENT_EXTS.has(ext) ||
+    SPREADSHEET_EXTS.has(ext) ||
+    OFFICE_MIMES.has(mime) ||
+    mime.startsWith('application/vnd.openxmlformats-officedocument.')
+  ) {
+    return 'office';
+  }
+
+  if (
+    TEXT_EXTS.has(ext) ||
+    CODE_EXTS.has(ext) ||
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    mime === 'application/xml' ||
+    mime === 'application/javascript' ||
+    mime === 'application/x-ipynb+json'
+  ) {
+    return 'text';
+  }
+
+  return 'unsupported';
+}
+
+export interface MaterialViewHashParams {
+  materialId?: string;
+  driveFileId?: string;
+  fileName?: string;
+  mimeType?: string;
+  driveLinkKind?: GoogleDriveLinkKind;
+}
+
+export function buildMaterialViewHash(params: MaterialViewHashParams): string {
+  const sp = new URLSearchParams();
+  if (params.materialId) {
+    sp.set('view', params.materialId);
+  } else if (params.driveFileId) {
+    sp.set('drive', params.driveFileId);
+    if (params.fileName) sp.set('name', params.fileName);
+    if (params.mimeType) sp.set('mime', params.mimeType);
+    if (params.driveLinkKind) sp.set('kind', params.driveLinkKind);
+  }
+  const qs = sp.toString();
+  return qs ? `#/materials?${qs}` : '#/materials';
+}
+
+export function parseMaterialViewHash(hash: string): MaterialViewHashParams | null {
+  const clean = hash.replace(/^#\/?/, '');
+  const qIndex = clean.indexOf('?');
+  if (qIndex === -1) return null;
+  const routePart = clean.slice(0, qIndex).replace(/\/+$/, '');
+  if (routePart !== 'materials') return null;
+
+  const sp = new URLSearchParams(clean.slice(qIndex + 1));
+  const materialId = sp.get('view')?.trim() || undefined;
+  const driveFileId = sp.get('drive')?.trim() || undefined;
+  if (!materialId && !driveFileId) return null;
+
+  const kindRaw = sp.get('kind')?.trim();
+  const driveLinkKind: GoogleDriveLinkKind | undefined =
+    kindRaw === 'file' || kindRaw === 'docs' || kindRaw === 'sheets' || kindRaw === 'slides'
+      ? kindRaw
+      : undefined;
+
+  return {
+    materialId,
+    driveFileId,
+    fileName: sp.get('name')?.trim() || undefined,
+    mimeType: sp.get('mime')?.trim() || undefined,
+    driveLinkKind,
+  };
+}

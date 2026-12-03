@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildMaterialViewHash,
   classifyFileExtension,
+  extractGoogleDriveUrlInfo,
   formatFileSize,
   getFileExtension,
   joinLocalPath,
+  parseMaterialViewHash,
+  resolveViewerMode,
   sortFolderEntries,
 } from './materialUtils';
 
@@ -175,5 +179,84 @@ describe('formatFileSize', () => {
     expect(formatFileSize(500)).toBe('500 B');
     expect(formatFileSize(2048)).toBe('2.0 KB');
     expect(formatFileSize(5 * 1024 * 1024)).toBe('5.0 MB');
+  });
+});
+
+describe('extractGoogleDriveUrlInfo', () => {
+  it('extracts file IDs and kinds for Google Drive, Docs, Slides, and Sheets URLs', () => {
+    expect(
+      extractGoogleDriveUrlInfo('https://drive.google.com/file/d/1AbCDefGhIJkLmNoPqRsTuVwXyZ/view?usp=sharing'),
+    ).toEqual({ fileId: '1AbCDefGhIJkLmNoPqRsTuVwXyZ', kind: 'file' });
+
+    expect(
+      extractGoogleDriveUrlInfo('https://drive.google.com/open?id=1AbCDefGhIJkLmNoPqRsTuVwXyZ'),
+    ).toEqual({ fileId: '1AbCDefGhIJkLmNoPqRsTuVwXyZ', kind: 'file' });
+
+    expect(
+      extractGoogleDriveUrlInfo('https://docs.google.com/document/d/1DocIdAbCdEfGhIjKl/edit'),
+    ).toEqual({ fileId: '1DocIdAbCdEfGhIjKl', kind: 'docs' });
+
+    expect(
+      extractGoogleDriveUrlInfo('https://docs.google.com/presentation/u/0/d/1SlideIdAbCdEfGhIj/present'),
+    ).toEqual({ fileId: '1SlideIdAbCdEfGhIj', kind: 'slides' });
+
+    expect(
+      extractGoogleDriveUrlInfo('https://docs.google.com/spreadsheets/d/1SheetIdAbCdEfGhIj/edit#gid=0'),
+    ).toEqual({ fileId: '1SheetIdAbCdEfGhIj', kind: 'sheets' });
+  });
+
+  it('ignores Google Drive folder URLs and non-Drive URLs', () => {
+    expect(
+      extractGoogleDriveUrlInfo('https://drive.google.com/drive/folders/1AbCDefGhIJkLmNoPqRs'),
+    ).toBeNull();
+    expect(extractGoogleDriveUrlInfo('https://www.youtube.com/watch?v=dQw4w9WgXcQ')).toBeNull();
+    expect(extractGoogleDriveUrlInfo('not a valid url')).toBeNull();
+  });
+});
+
+describe('resolveViewerMode', () => {
+  it('maps extensions and MIME types to in-app viewer modes', () => {
+    expect(resolveViewerMode('Notes.pdf')).toBe('pdf');
+    expect(resolveViewerMode('Untitled', 'application/pdf')).toBe('pdf');
+    expect(resolveViewerMode('Diagram.webp')).toBe('image');
+    expect(resolveViewerMode('Lecture.mp4')).toBe('video');
+    expect(resolveViewerMode('Podcast.mp3')).toBe('audio');
+    expect(resolveViewerMode('Textbook.epub')).toBe('epub');
+    expect(resolveViewerMode('Analysis.ipynb')).toBe('text');
+    expect(resolveViewerMode('Dataset.csv')).toBe('text');
+    expect(resolveViewerMode('Slides.pptx')).toBe('office');
+    expect(resolveViewerMode('Google Doc', 'application/vnd.google-apps.document')).toBe('office');
+    expect(resolveViewerMode('Lecture.mkv')).toBe('unsupported');
+    expect(resolveViewerMode('Archive.zip')).toBe('unsupported');
+  });
+});
+
+describe('material view hash helpers', () => {
+  it('builds and parses material ID and standalone Drive viewer hashes', () => {
+    const matHash = buildMaterialViewHash({ materialId: 'mat_123' });
+    expect(matHash).toBe('#/materials?view=mat_123');
+    expect(parseMaterialViewHash(matHash)).toEqual({
+      materialId: 'mat_123',
+      driveFileId: undefined,
+      fileName: undefined,
+      mimeType: undefined,
+      driveLinkKind: undefined,
+    });
+
+    const driveHash = buildMaterialViewHash({
+      driveFileId: 'drv_999',
+      fileName: 'Unit 2.pdf',
+      mimeType: 'application/pdf',
+    });
+    expect(parseMaterialViewHash(driveHash)).toEqual({
+      materialId: undefined,
+      driveFileId: 'drv_999',
+      fileName: 'Unit 2.pdf',
+      mimeType: 'application/pdf',
+      driveLinkKind: undefined,
+    });
+
+    expect(parseMaterialViewHash('#/materials')).toBeNull();
+    expect(parseMaterialViewHash('#/tasks?view=123')).toBeNull();
   });
 });

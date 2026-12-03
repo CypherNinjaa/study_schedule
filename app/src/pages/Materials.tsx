@@ -2,9 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import {
   Check,
   Cloud,
-  Download,
   Edit2,
   ExternalLink,
+  Eye,
   File,
   FileText,
   Folder,
@@ -33,15 +33,17 @@ import { DriveSyncOverlay } from '@/components/ui/DriveSyncOverlay';
 import { GoogleMark } from '@/components/ui/GoogleMark';
 import { Modal } from '@/components/ui/Modal';
 import { FolderExplorer } from '@/components/materials/FolderExplorer';
+import { MaterialViewer } from '@/components/materials/MaterialViewer';
 import { OpenWithModal, type OpenWithTarget } from '@/components/materials/OpenWithModal';
+import type { MaterialViewerTarget } from '@/components/materials/viewerTypes';
 import { confirmAction } from '@/utils/confirm';
 import { formatDateShort } from '@/utils/date';
 import { cn } from '@/utils/misc';
+import { deleteCachedDriveFile } from '@/services/driveFileCache';
 import {
   deleteMaterialHandle,
   getMaterialHandle,
   isDirectoryPickerSupported,
-  openFileHandleInBrowser,
   pickMaterialDirectory,
   pickMaterialFile,
   saveMaterialDirectoryHandle,
@@ -50,9 +52,13 @@ import {
   type FSFileHandle,
 } from '@/services/fileStorage';
 import {
+  buildMaterialViewHash,
   classifyFileExtension,
+  extractGoogleDriveUrlInfo,
   formatFileSize,
   joinLocalPath,
+  parseMaterialViewHash,
+  resolveViewerMode,
   stripFileExtension,
 } from '@/services/materialUtils';
 import {
@@ -62,7 +68,7 @@ import {
   getDriveStateSnapshot,
   isGoogleDriveConfigured,
   markDriveLocalDirty,
-  openDriveFile,
+  reconnectGoogleDrive,
   scheduleDriveWorkspaceSync,
   subscribeDriveState,
   syncWorkspaceWithDrive,
@@ -114,8 +120,110 @@ export function Materials() {
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [selectedMaterialId, setSelectedMaterialId] = useState<string | null>(null);
   const [openWithTarget, setOpenWithTarget] = useState<OpenWithTarget | null>(null);
+  const [viewerTarget, setViewerTarget] = useState<MaterialViewerTarget | null>(null);
   const [driveConnecting, setDriveConnecting] = useState(false);
   const [manualSyncing, setManualSyncing] = useState(false);
+
+  const subjectsById = useMemo(
+    () => new Map(data.subjects.map((s) => [s.id, s])),
+    [data.subjects],
+  );
+
+  const openInMaterialViewer = useCallback(
+    (target: MaterialViewerTarget, opts?: { pushHistory?: boolean }) => {
+      setViewerTarget(target);
+      if (opts?.pushHistory !== false && (target.materialId || target.driveFileId)) {
+        const nextHash = buildMaterialViewHash({
+          materialId: target.materialId,
+          driveFileId: target.driveFileId || undefined,
+          fileName: target.fileName,
+          mimeType: target.mimeType,
+          driveLinkKind: target.driveLinkKind,
+        });
+        if (window.location.hash !== nextHash) {
+          window.history.pushState({ materialViewer: true }, '', nextHash);
+        }
+      }
+    },
+    [],
+  );
+
+  const closeMaterialViewer = useCallback(() => {
+    setViewerTarget(null);
+    if (parseMaterialViewHash(window.location.hash)) {
+      window.history.replaceState(null, '', '#/materials');
+    }
+  }, []);
+
+  const syncViewerFromHash = useCallback(() => {
+    const parsed = parseMaterialViewHash(window.location.hash);
+    if (!parsed) {
+      setViewerTarget(null);
+      return;
+    }
+
+    if (parsed.materialId) {
+      const found = materials.find((item) => item.id === parsed.materialId);
+      if (!found) return;
+      const subj = found.subjectId ? subjectsById.get(found.subjectId) : undefined;
+      const driveLinkInfo = found.url ? extractGoogleDriveUrlInfo(found.url) : null;
+      if (found.driveFileId || driveLinkInfo) {
+        setViewerTarget({
+          materialId: found.id,
+          title: found.title,
+          fileName: found.fileName || found.title,
+          fileSize: found.fileSize,
+          mimeType: found.mimeType,
+          subjectCode: subj?.code,
+          subjectColor: subj?.color,
+          driveFileId: found.driveFileId || driveLinkInfo?.fileId,
+          driveWebViewLink: found.driveWebViewLink || found.url,
+          driveLinkKind: driveLinkInfo?.kind,
+          fullPath: found.filePath || null,
+        });
+      } else if (found.fileHandleKey) {
+        void getMaterialHandle(found.fileHandleKey).then((handle) => {
+          if (!handle) return;
+          setViewerTarget({
+            materialId: found.id,
+            title: found.title,
+            fileName: found.fileName || handle.name,
+            fileSize: found.fileSize,
+            mimeType: found.mimeType,
+            subjectCode: subj?.code,
+            subjectColor: subj?.color,
+            localHandle: handle,
+            fullPath: found.filePath || null,
+          });
+        });
+      }
+      return;
+    }
+
+    if (parsed.driveFileId) {
+      setViewerTarget({
+        title: stripFileExtension(parsed.fileName || 'Drive File') || parsed.fileName || 'Drive File',
+        fileName: parsed.fileName || 'Drive File',
+        mimeType: parsed.mimeType,
+        driveFileId: parsed.driveFileId,
+        driveLinkKind: parsed.driveLinkKind,
+      });
+    }
+  }, [materials, subjectsById]);
+
+  useEffect(() => {
+    syncViewerFromHash();
+  }, [syncViewerFromHash]);
+
+  useEffect(() => {
+    const onNav = () => syncViewerFromHash();
+    window.addEventListener('popstate', onNav);
+    window.addEventListener('hashchange', onNav);
+    return () => {
+      window.removeEventListener('popstate', onNav);
+      window.removeEventListener('hashchange', onNav);
+    };
+  }, [syncViewerFromHash]);
 
   const driveState = useSyncExternalStore(
     subscribeDriveState,
@@ -123,6 +231,7 @@ export function Materials() {
     getDriveServerSnapshot,
   );
   const driveSession = driveState.session;
+  const driveAccount = driveState.account;
   const driveSyncing = driveState.syncStatus === 'syncing';
 
   const syncMaterialsWithDrive = useCallback(
@@ -177,13 +286,16 @@ export function Materials() {
     }
     setDriveConnecting(true);
     try {
-      const session = await connectGoogleDrive({ prompt: 'select_account' });
+      const wasPaused = Boolean(driveAccount);
+      const session = wasPaused
+        ? await reconnectGoogleDrive()
+        : await connectGoogleDrive({ prompt: 'select_account' });
       const syncRes = await syncMaterialsWithDrive({ silent: true, forceReconcile: true });
       const totalCount =
         syncRes.totalMaterials ?? useDataStore.getState().data?.studyMaterials.length ?? 0;
       toast({
         kind: 'success',
-        title: 'Google Drive connected',
+        title: wasPaused ? 'Google Drive resumed' : 'Google Drive connected',
         message:
           syncRes.ok && totalCount > 0
             ? `${session.email || 'Google Account'} · ${totalCount} material(s) synced.`
@@ -229,32 +341,41 @@ export function Materials() {
       return;
     }
 
+    const subj = m.subjectId ? subjectsById.get(m.subjectId) : undefined;
+
     if (m.type === 'link' && m.url) {
+      const driveInfo = extractGoogleDriveUrlInfo(m.url);
+      if (driveInfo) {
+        openInMaterialViewer({
+          materialId: m.id,
+          title: m.title,
+          fileName: m.fileName || m.title,
+          fileSize: m.fileSize,
+          mimeType: m.mimeType,
+          subjectCode: subj?.code,
+          subjectColor: subj?.color,
+          driveFileId: driveInfo.fileId,
+          driveWebViewLink: m.url,
+          driveLinkKind: driveInfo.kind,
+        });
+        return;
+      }
       window.open(m.url, '_blank', 'noopener,noreferrer');
       return;
     }
 
     if (m.driveFileId) {
-      const targetName = m.fileName || m.title;
-      const cls = classifyFileExtension(targetName);
-      if (cls.defaultAction === 'browser') {
-        await openDriveFile(
-          {
-            driveFileId: m.driveFileId,
-            driveWebViewLink: m.driveWebViewLink,
-            fileName: targetName,
-          },
-          'web',
-        );
-        return;
-      }
-      setOpenWithTarget({
-        fileName: targetName,
+      openInMaterialViewer({
+        materialId: m.id,
+        title: m.title,
+        fileName: m.fileName || m.title,
         fileSize: m.fileSize,
-        handle: null,
-        fullPath: m.filePath || null,
+        mimeType: m.mimeType,
+        subjectCode: subj?.code,
+        subjectColor: subj?.color,
         driveFileId: m.driveFileId,
         driveWebViewLink: m.driveWebViewLink || null,
+        fullPath: m.filePath || null,
       });
       return;
     }
@@ -263,14 +384,34 @@ export function Materials() {
       const handle = await getMaterialHandle(m.fileHandleKey);
       if (handle) {
         const fileName = m.fileName || handle.name;
-        const cls = classifyFileExtension(fileName);
-        if (cls.defaultAction === 'browser') {
-          const success = await openFileHandleInBrowser(handle);
-          if (success) return;
+        const viewerMode = resolveViewerMode(fileName, m.mimeType);
+        if (
+          viewerMode === 'pdf' ||
+          viewerMode === 'image' ||
+          viewerMode === 'video' ||
+          viewerMode === 'audio' ||
+          viewerMode === 'epub' ||
+          viewerMode === 'text'
+        ) {
+          openInMaterialViewer({
+            materialId: m.id,
+            title: m.title,
+            fileName,
+            fileSize: m.fileSize,
+            mimeType: m.mimeType,
+            subjectCode: subj?.code,
+            subjectColor: subj?.color,
+            localHandle: handle,
+            fullPath: m.filePath || null,
+          });
+          return;
         }
         setOpenWithTarget({
+          materialId: m.id,
+          title: m.title,
           fileName,
           fileSize: m.fileSize,
+          mimeType: m.mimeType,
           handle,
           fullPath: m.filePath || null,
         });
@@ -410,6 +551,7 @@ export function Materials() {
         }
         if (m.driveFileId) {
           void trashDriveFile(m.driveFileId);
+          void deleteCachedDriveFile(m.driveFileId);
         }
         if (activeFolderId === m.id) {
           setActiveFolderId(null);
@@ -452,11 +594,16 @@ export function Materials() {
                   className={cn(
                     'btn-outline btn-sm gap-1.5',
                     driveSession && 'border-sky-500/40 bg-sky-500/10 text-sky-400',
+                    !driveSession &&
+                      driveAccount &&
+                      'border-amber-500/40 bg-amber-500/10 text-amber-500',
                   )}
                   title={
                     driveSession
                       ? `Signed in as ${driveSession.email || 'Google Drive'} — click to disconnect`
-                      : 'Connect Google Drive to sync materials across devices'
+                      : driveAccount
+                        ? `Resume Google Drive sync for ${driveAccount.email || driveAccount.displayName || 'your account'}`
+                        : 'Connect Google Drive to sync materials across devices'
                   }
                 >
                   {driveConnecting ? (
@@ -468,7 +615,9 @@ export function Materials() {
                   )}
                   {driveSession
                     ? `Drive: ${driveSession.email?.split('@')[0] || 'Connected'}`
-                    : 'Connect Google Drive'}
+                    : driveAccount
+                      ? 'Resume Drive'
+                      : 'Connect Google Drive'}
                 </button>
               </>
             )}
@@ -488,6 +637,7 @@ export function Materials() {
           material={activeFolder}
           onBack={() => setActiveFolderId(null)}
           onOpenWith={(target) => setOpenWithTarget(target)}
+          onOpenInViewer={(target) => openInMaterialViewer(target)}
           onPinFile={(fileHandle, fileMeta, rel) =>
             handlePinNestedFile(activeFolder, fileHandle, fileMeta, rel)
           }
@@ -663,7 +813,17 @@ export function Materials() {
         />
       )}
 
-      <OpenWithModal target={openWithTarget} onClose={() => setOpenWithTarget(null)} />
+      <OpenWithModal
+        target={openWithTarget}
+        onClose={() => setOpenWithTarget(null)}
+        onOpenInViewer={(target) => openInMaterialViewer(target)}
+      />
+
+      <MaterialViewer
+        target={viewerTarget}
+        onClose={closeMaterialViewer}
+        onOpenWith={(target) => setOpenWithTarget(target)}
+      />
 
       <DriveSyncOverlay
         open={driveConnecting || manualSyncing}
@@ -802,10 +962,10 @@ function MaterialGridCard({
         >
           {isFolder ? (
             <FolderOpen size={12} />
-          ) : m.type === 'link' ? (
+          ) : m.type === 'link' && !extractGoogleDriveUrlInfo(m.url || '') ? (
             <ExternalLink size={12} />
           ) : (
-            <Download size={12} />
+            <Eye size={12} />
           )}
           {isFolder ? 'Browse' : 'Open'}
         </button>
@@ -897,7 +1057,13 @@ function MaterialListRow({
           className="btn-outline btn-xs gap-1 text-accent border-accent/40"
           onClick={onOpen}
         >
-          {isFolder ? <FolderOpen size={12} /> : <ExternalLink size={12} />}
+          {isFolder ? (
+            <FolderOpen size={12} />
+          ) : m.type === 'link' && !extractGoogleDriveUrlInfo(m.url || '') ? (
+            <ExternalLink size={12} />
+          ) : (
+            <Eye size={12} />
+          )}
           {isFolder ? 'Browse' : 'Open'}
         </button>
         <button

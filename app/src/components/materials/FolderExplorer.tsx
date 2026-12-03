@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   ArrowLeft,
   ArrowUp,
   ChevronRight,
   Cloud,
   Copy,
-  ExternalLink,
+  Eye,
   Folder,
   FolderOpen,
   Grid,
@@ -21,25 +21,29 @@ import {
   getMaterialDirectoryHandle,
   isDirectoryPickerSupported,
   listDirectoryEntries,
-  openFileHandleInBrowser,
   type FSDirectoryHandle,
   type FSFileHandle,
 } from '@/services/fileStorage';
 import {
-  connectGoogleDrive,
+  getDriveServerSnapshot,
+  getDriveStateSnapshot,
   listDriveFolderEntries,
-  openDriveFile,
+  reconnectGoogleDrive,
+  subscribeDriveState,
   type DriveFolderEntry,
 } from '@/services/googleDrive';
 import {
   classifyFileExtension,
   formatFileSize,
   joinLocalPath,
+  resolveViewerMode,
   sortFolderEntries,
+  stripFileExtension,
   type FolderSortKey,
 } from '@/services/materialUtils';
 import { getCategoryIcon } from '@/components/materials/categoryIcons';
 import type { OpenWithTarget } from '@/components/materials/OpenWithModal';
+import type { MaterialViewerTarget } from '@/components/materials/viewerTypes';
 import { GoogleMark } from '@/components/ui/GoogleMark';
 import { Card } from '@/components/ui/Primitives';
 import { useFeedbackStore } from '@/store/useFeedbackStore';
@@ -78,6 +82,7 @@ export function FolderExplorer({
   material,
   onBack,
   onOpenWith,
+  onOpenInViewer,
   onPinFile,
   onPinCloudFile,
   onLinkFolder,
@@ -85,6 +90,7 @@ export function FolderExplorer({
   material: StudyMaterial;
   onBack: () => void;
   onOpenWith: (target: OpenWithTarget) => void;
+  onOpenInViewer: (target: MaterialViewerTarget) => void;
   onPinFile: (
     fileHandle: FSFileHandle,
     fileMeta: { name: string; size?: number },
@@ -94,6 +100,11 @@ export function FolderExplorer({
   onLinkFolder: (material: StudyMaterial) => Promise<FSDirectoryHandle | null>;
 }) {
   const toast = useFeedbackStore((s) => s.toast);
+  const driveState = useSyncExternalStore(
+    subscribeDriveState,
+    getDriveStateSnapshot,
+    getDriveServerSnapshot,
+  );
   const isCloudFolder = Boolean(
     material.driveFileId && (material.cloudProvider === 'gdrive' || !material.fileHandleKey),
   );
@@ -312,29 +323,25 @@ export function FolderExplorer({
   const openFileItem = useCallback(
     async (item: ExplorerItem, forceAskApp = false) => {
       if (item.kind !== 'file') return;
-      const cls = classifyFileExtension(item.name);
 
       if (item.driveEntry) {
-        if (!forceAskApp && cls.defaultAction === 'browser') {
-          await openDriveFile(
-            {
-              driveFileId: item.driveEntry.id,
-              driveWebViewLink: item.driveEntry.webViewLink,
-              fileName: item.name,
-            },
-            'web',
-          );
-          toast({
-            kind: 'success',
-            title: `Opened ${item.name}`,
-            message: 'Opened from Google Drive in a new tab.',
+        if (!forceAskApp) {
+          onOpenInViewer({
+            title: stripFileExtension(item.name) || item.name,
+            fileName: item.name,
+            fileSize: item.size,
+            mimeType: item.driveEntry.mimeType,
+            driveFileId: item.driveEntry.id,
+            driveWebViewLink: item.driveEntry.webViewLink || null,
           });
           return;
         }
 
         onOpenWith({
+          title: stripFileExtension(item.name) || item.name,
           fileName: item.name,
           fileSize: item.size,
+          mimeType: item.driveEntry.mimeType,
           handle: null,
           fullPath: null,
           driveFileId: item.driveEntry.id,
@@ -346,27 +353,36 @@ export function FolderExplorer({
       if (!item.localHandle) return;
       const fileHandle = item.localHandle as FSFileHandle;
       const fullPath = joinLocalPath(material.filePath, [...relativeSegments, item.name]);
+      const viewerMode = resolveViewerMode(item.name);
 
-      if (!forceAskApp && cls.defaultAction === 'browser') {
-        const ok = await openFileHandleInBrowser(fileHandle);
-        if (ok) {
-          toast({
-            kind: 'success',
-            title: `Opened ${item.name}`,
-            message: cls.suggestedApps[0]?.name || 'Opened in browser',
-          });
-          return;
-        }
+      if (
+        !forceAskApp &&
+        (viewerMode === 'pdf' ||
+          viewerMode === 'image' ||
+          viewerMode === 'video' ||
+          viewerMode === 'audio' ||
+          viewerMode === 'epub' ||
+          viewerMode === 'text')
+      ) {
+        onOpenInViewer({
+          title: stripFileExtension(item.name) || item.name,
+          fileName: item.name,
+          fileSize: item.size,
+          localHandle: fileHandle,
+          fullPath,
+        });
+        return;
       }
 
       onOpenWith({
+        title: stripFileExtension(item.name) || item.name,
         fileName: item.name,
         fileSize: item.size,
         handle: fileHandle,
         fullPath,
       });
     },
-    [material.filePath, relativeSegments, onOpenWith, toast],
+    [material.filePath, relativeSegments, onOpenInViewer, onOpenWith],
   );
 
   const handleOpenEntry = useCallback(
@@ -404,7 +420,7 @@ export function FolderExplorer({
 
   const handleSignInDriveForFolder = async () => {
     try {
-      await connectGoogleDrive({ prompt: '' });
+      await reconnectGoogleDrive();
       if (currentDriveFolderId) {
         await loadCloudDirectory(currentDriveFolderId);
       }
@@ -541,18 +557,7 @@ export function FolderExplorer({
                 <RefreshCw size={14} />
               </button>
             )}
-            {isCloudFolder ? (
-              material.driveWebViewLink && (
-                <a
-                  href={material.driveWebViewLink}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="btn-outline btn-xs gap-1 text-sky-400 border-sky-500/40"
-                >
-                  <ExternalLink size={12} /> Open in Drive
-                </a>
-              )
-            ) : (
+            {!isCloudFolder && (
               <button
                 type="button"
                 className="btn-outline btn-xs gap-1"
@@ -642,11 +647,14 @@ export function FolderExplorer({
               <Cloud size={24} />
             </div>
             <h3 className="text-base font-semibold text-ink">
-              Connect Google Drive to browse &ldquo;{material.title}&rdquo;
+              {driveState.account
+                ? `Resume Google Drive to browse “${material.title}”`
+                : `Connect Google Drive to browse “${material.title}”`}
             </h3>
             <p className="text-xs leading-relaxed text-muted">
-              Sign in with Google once to list all subfolders and open files uploaded inside this
-              cloud folder.
+              {driveState.account
+                ? `Click once to resume your ${driveState.account.email || 'Google'} session and browse files directly inside StudyOS.`
+                : 'Sign in with Google once to list all subfolders and open files directly inside StudyOS.'}
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
               <button
@@ -654,18 +662,9 @@ export function FolderExplorer({
                 className="btn-primary btn-sm gap-2"
                 onClick={() => void handleSignInDriveForFolder()}
               >
-                <GoogleMark size={15} /> Sign in with Google Drive
+                <GoogleMark size={15} />{' '}
+                {driveState.account ? 'Resume Google Drive' : 'Sign in with Google Drive'}
               </button>
-              {material.driveWebViewLink && (
-                <a
-                  href={material.driveWebViewLink}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="btn-outline btn-sm gap-1.5"
-                >
-                  <ExternalLink size={13} /> Open in Google Drive
-                </a>
-              )}
               <button type="button" className="btn-outline btn-sm" onClick={onBack}>
                 Back
               </button>
@@ -823,8 +822,8 @@ export function FolderExplorer({
                     title={
                       isDir
                         ? 'Double-click to open folder'
-                        : cls?.defaultAction === 'browser'
-                          ? 'Double-click to open in browser'
+                        : item.driveEntry || cls?.defaultAction === 'browser'
+                          ? 'Double-click to preview inside StudyOS'
                           : 'Double-click to choose app to open with'
                     }
                   >
@@ -856,7 +855,7 @@ export function FolderExplorer({
                         className="btn-outline btn-xs gap-1 text-accent border-accent/40"
                         onClick={() => void handleOpenEntry(item)}
                       >
-                        <ExternalLink size={11} />
+                        {isDir ? <FolderOpen size={11} /> : <Eye size={11} />}
                         Open
                       </button>
 
@@ -994,8 +993,8 @@ export function FolderExplorer({
               {fileCount === 1 ? 'file' : 'files'}
             </span>
             <span>
-              Double-click a folder to open · Double-click PDF/media for browser · Office files
-              prompt app choice
+              Double-click a folder to browse · Double-click files to open directly inside
+              StudyOS
             </span>
           </div>
         </Card>

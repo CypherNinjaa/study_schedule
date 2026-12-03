@@ -3,7 +3,13 @@ import { createDefaultData } from '@/data/defaults';
 import { serialize } from './schema';
 import {
   DRIVE_SYNC_DEBOUNCE_MS,
+  DriveHttpError,
   buildDriveMultipartRequest,
+  connectGoogleDrive,
+  disconnectGoogleDrive,
+  fetchDriveFileContent,
+  getDriveAccount,
+  getDriveEmbedPreviewUrl,
   getDriveSession,
   getDriveStateSnapshot,
   isDriveLocalDirty,
@@ -13,6 +19,8 @@ import {
   markDriveLocalDirty,
   parseFolderUploadFiles,
   reconcileDriveFolderMaterials,
+  reconnectGoogleDrive,
+  refreshDriveSnapshotFromStorage,
   resetDriveSyncState,
   saveWorkspaceToDrive,
   scheduleDriveWorkspaceSync,
@@ -746,5 +754,234 @@ describe('Google Drive anti-flooding safeguards', () => {
     });
     expect(second).toMatchObject({ ok: true, action: 'noop', throttled: true });
     expect(fetchCalls).toBe(callsAfterFirst);
+  });
+});
+
+function createStorageMock(initial?: [string, string][]) {
+  const map = new Map<string, string>(initial);
+  return {
+    map,
+    storage: {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        map.set(k, v);
+      },
+      removeItem: (k: string) => {
+        map.delete(k);
+      },
+    },
+  };
+}
+
+describe('persistent Google Drive auth, account memory & file fetching', () => {
+  afterEach(() => {
+    resetDriveSyncState();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('migrates valid sessionStorage token into localStorage and remembers DriveAccount', () => {
+    const validSession: DriveSession = {
+      accessToken: 'ya29.legacy',
+      expiresAt: Date.now() + 3600_000,
+      email: 'vikash@example.com',
+      displayName: 'Vikash',
+      folderId: 'folder-abc',
+    };
+    const localMock = createStorageMock();
+    const sessionMock = createStorageMock([['pos:gdrive-session', JSON.stringify(validSession)]]);
+    vi.stubGlobal('window', {
+      localStorage: localMock.storage,
+      sessionStorage: sessionMock.storage,
+    });
+
+    const loaded = getDriveSession();
+    expect(loaded?.accessToken).toBe('ya29.legacy');
+    expect(localMock.map.has('pos:gdrive-session')).toBe(true);
+    expect(sessionMock.map.has('pos:gdrive-session')).toBe(false);
+    expect(getDriveAccount()).toMatchObject({
+      email: 'vikash@example.com',
+      displayName: 'Vikash',
+      folderId: 'folder-abc',
+    });
+  });
+
+  it('preserves DriveAccount and sets needsReconnect when stored access token expires', () => {
+    const expiredSession: DriveSession = {
+      accessToken: 'ya29.old',
+      expiresAt: Date.now() - 10_000,
+      email: 'vikash@example.com',
+      displayName: 'Vikash',
+      folderId: 'folder-1',
+      dataFileId: 'data-1',
+    };
+    const localMock = createStorageMock([['pos:gdrive-session', JSON.stringify(expiredSession)]]);
+    vi.stubGlobal('window', { localStorage: localMock.storage });
+
+    expect(getDriveSession()).toBeNull();
+    expect(localMock.map.has('pos:gdrive-session')).toBe(false);
+    expect(getDriveAccount()).toMatchObject({
+      email: 'vikash@example.com',
+      displayName: 'Vikash',
+      folderId: 'folder-1',
+      dataFileId: 'data-1',
+    });
+
+    refreshDriveSnapshotFromStorage();
+    const snap = getDriveStateSnapshot();
+    expect(snap.session).toBeNull();
+    expect(snap.needsReconnect).toBe(true);
+    expect(snap.account?.email).toBe('vikash@example.com');
+  });
+
+  it('keeps DriveAccount on HTTP 401 expiry and clears both only on explicit disconnect', async () => {
+    const activeSession: DriveSession = {
+      accessToken: 'ya29.revoked',
+      expiresAt: Date.now() + 3600_000,
+      email: 'vikash@example.com',
+      displayName: 'Vikash',
+      folderId: 'folder-1',
+    };
+    const localMock = createStorageMock([['pos:gdrive-session', JSON.stringify(activeSession)]]);
+    vi.stubGlobal('window', { localStorage: localMock.storage });
+    refreshDriveSnapshotFromStorage();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('Unauthorized', { status: 401 })),
+    );
+
+    await expect(
+      fetchDriveFileContent('file-1', { requireExistingSession: true }),
+    ).rejects.toMatchObject({
+      name: 'DriveHttpError',
+      status: 401,
+    });
+
+    expect(getDriveSession()).toBeNull();
+    expect(getDriveAccount()?.email).toBe('vikash@example.com');
+    expect(getDriveStateSnapshot().needsReconnect).toBe(true);
+
+    disconnectGoogleDrive();
+    expect(getDriveAccount()).toBeNull();
+    expect(getDriveStateSnapshot().needsReconnect).toBe(false);
+  });
+
+  it('passes login_hint and silent prompt when reconnecting a remembered account, and omits hint on switch', async () => {
+    const localMock = createStorageMock([
+      [
+        'pos:gdrive-account',
+        JSON.stringify({
+          email: 'vikash@example.com',
+          displayName: 'Vikash',
+          connectedAt: '2026-12-03T10:00:00.000Z',
+        }),
+      ],
+    ]);
+
+    const initConfigs: Array<{ login_hint?: string }> = [];
+    const requestOpts: Array<{ prompt?: string; hint?: string }> = [];
+
+    vi.stubGlobal('import', undefined);
+    vi.stubGlobal('document', {
+      querySelector: () => null,
+      head: { appendChild: vi.fn() },
+    });
+    vi.stubGlobal('window', {
+      localStorage: localMock.storage,
+      google: {
+        accounts: {
+          oauth2: {
+            initTokenClient: (cfg: {
+              login_hint?: string;
+              callback: (resp: { access_token?: string; expires_in?: number }) => void;
+            }) => {
+              initConfigs.push({ login_hint: cfg.login_hint });
+              return {
+                requestAccessToken: (opts: { prompt?: string; hint?: string } = {}) => {
+                  requestOpts.push(opts);
+                  cfg.callback({ access_token: 'ya29.fresh', expires_in: 3600 });
+                },
+              };
+            },
+          },
+        },
+      },
+    });
+    vi.stubEnv('VITE_GOOGLE_CLIENT_ID', 'test-client-id.apps.googleusercontent.com');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({ user: { emailAddress: 'vikash@example.com', displayName: 'Vikash' } }),
+          { status: 200 },
+        ),
+      ),
+    );
+
+    const resumed = await reconnectGoogleDrive();
+    expect(resumed.accessToken).toBe('ya29.fresh');
+    expect(initConfigs[0]).toEqual({ login_hint: 'vikash@example.com' });
+    expect(requestOpts[0]).toEqual({ prompt: '', hint: 'vikash@example.com' });
+
+    await connectGoogleDrive({ prompt: 'select_account' });
+    expect(initConfigs[1]).toEqual({ login_hint: undefined });
+    expect(requestOpts[1]).toEqual({ prompt: 'select_account' });
+  });
+
+  it('builds /preview embed URLs and exports Google Workspace files as PDF', async () => {
+    expect(getDriveEmbedPreviewUrl('abc123')).toBe('https://drive.google.com/file/d/abc123/preview');
+    expect(getDriveEmbedPreviewUrl('doc1', 'docs')).toBe(
+      'https://docs.google.com/document/d/doc1/preview',
+    );
+    expect(getDriveEmbedPreviewUrl('slide1', 'slides')).toBe(
+      'https://docs.google.com/presentation/d/slide1/preview',
+    );
+    expect(getDriveEmbedPreviewUrl('sheet1', 'sheets')).toBe(
+      'https://docs.google.com/spreadsheets/d/sheet1/preview',
+    );
+
+    const localMock = createStorageMock([
+      [
+        'pos:gdrive-session',
+        JSON.stringify({ accessToken: 'ya29.ok', expiresAt: Date.now() + 3600_000 }),
+      ],
+    ]);
+    vi.stubGlobal('window', { localStorage: localMock.storage });
+
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        requestedUrls.push(u);
+        if (u.includes('missing-id')) {
+          return new Response('Not Found', { status: 404 });
+        }
+        return new Response(new Uint8Array([37, 80, 68, 70]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/pdf' },
+        });
+      }),
+    );
+
+    const exported = await fetchDriveFileContent('gdoc-1', {
+      mimeType: 'application/vnd.google-apps.presentation',
+      requireExistingSession: true,
+    });
+    expect(exported.exportedAsPdf).toBe(true);
+    expect(exported.mimeType).toBe('application/pdf');
+    expect(requestedUrls[0]).toContain('/files/gdoc-1/export?mimeType=application%2Fpdf');
+
+    const rawPdf = await fetchDriveFileContent('pdf-1', {
+      mimeType: 'application/pdf',
+      requireExistingSession: true,
+    });
+    expect(rawPdf.exportedAsPdf).toBe(false);
+    expect(requestedUrls[1]).toContain('/files/pdf-1?alt=media');
+
+    await expect(
+      fetchDriveFileContent('missing-id', { requireExistingSession: true }),
+    ).rejects.toBeInstanceOf(DriveHttpError);
   });
 });

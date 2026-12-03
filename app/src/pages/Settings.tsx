@@ -35,6 +35,7 @@ import {
   getDriveServerSnapshot,
   getDriveStateSnapshot,
   isGoogleDriveConfigured,
+  reconnectGoogleDrive,
   saveWorkspaceToDrive,
   subscribeDriveState,
   syncWorkspaceWithDrive,
@@ -240,7 +241,9 @@ function GoogleDriveSyncCard() {
     getDriveServerSnapshot,
   );
   const session = driveState.session;
-  const [busy, setBusy] = useState<'connect' | 'backup' | 'restore' | null>(null);
+  const account = driveState.account;
+  const activeIdentity = session ?? account;
+  const [busy, setBusy] = useState<'connect' | 'resume' | 'backup' | 'restore' | null>(null);
 
   if (!isGoogleDriveConfigured()) return null;
 
@@ -269,6 +272,37 @@ function GoogleDriveSyncCard() {
         kind: 'error',
         title: 'Google sign-in failed',
         message: err instanceof Error ? err.message : 'Unable to connect Google Drive.',
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleResume = async () => {
+    setBusy('resume');
+    try {
+      const next = await reconnectGoogleDrive();
+      const syncRes = await syncWorkspaceWithDrive({
+        getData: () => useDataStore.getState().data,
+        applyRemote: applyDriveWorkspace,
+        mode: 'auto',
+        forceReconcileMaterials: true,
+      });
+      const totalMats =
+        syncRes.totalMaterials ?? useDataStore.getState().data?.studyMaterials.length ?? 0;
+      toast({
+        kind: 'success',
+        title: 'Resumed Google Drive',
+        message:
+          syncRes.ok && (syncRes.action === 'pulled' || syncRes.action === 'merged')
+            ? `${next.email || next.displayName || 'Account'} · Synced workspace & ${totalMats} study material(s).`
+            : next.email || next.displayName || 'Workspace JSON and materials sync resumed.',
+      });
+    } catch (err) {
+      toast({
+        kind: 'error',
+        title: 'Google Drive resume failed',
+        message: err instanceof Error ? err.message : 'Unable to resume Google Drive.',
       });
     } finally {
       setBusy(null);
@@ -340,15 +374,17 @@ function GoogleDriveSyncCard() {
   return (
     <CollapsibleSectionCard
       title="Google Drive Cloud (Workspace + Materials)"
-      badge={session ? 'Connected' : 'Not connected'}
-      badgeToneClass={session ? 'text-ok' : 'text-muted'}
+      badge={session ? 'Connected' : account ? 'Session paused' : 'Not connected'}
+      badgeToneClass={session ? 'text-ok' : account ? 'text-warn' : 'text-muted'}
       subtitle={
         session
           ? `Syncing JSON & Materials to ${session.email || session.displayName || 'Google Drive'}`
-          : 'Click to connect Google Drive backup across devices'
+          : account
+            ? `Linked to ${account.email || account.displayName || 'Google Drive'} — click to resume`
+            : 'Click to connect Google Drive backup across devices'
       }
     >
-      {!session ? (
+      {!activeIdentity ? (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-xs text-muted">
             Sign in with Google to auto-sync <code className="rounded bg-elevated px-1 py-0.5 text-[11px]">productivity-data.json</code> and uploaded PDFs/slides to your private <span className="font-medium text-ink">StudyOS Materials</span> Drive folder.
@@ -371,48 +407,73 @@ function GoogleDriveSyncCard() {
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              {session.photoUrl ? (
+              {activeIdentity.photoUrl ? (
                 <img
-                  src={session.photoUrl}
-                  alt={session.displayName || 'Google avatar'}
+                  src={activeIdentity.photoUrl}
+                  alt={activeIdentity.displayName || 'Google avatar'}
                   referrerPolicy="no-referrer"
                   className="h-9 w-9 rounded-full object-cover border border-line shrink-0"
                 />
               ) : (
                 <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent text-xs font-semibold text-white">
-                  {(session.displayName || session.email || 'G')[0].toUpperCase()}
+                  {(activeIdentity.displayName || activeIdentity.email || 'G')[0].toUpperCase()}
                 </div>
               )}
               <div className="min-w-0">
                 <p className="truncate text-sm font-medium text-ink">
-                  {session.displayName || 'Google Account'}
+                  {activeIdentity.displayName || 'Google Account'}
                 </p>
-                {session.email && (
-                  <p className="truncate text-xs text-muted">{session.email}</p>
+                {activeIdentity.email && (
+                  <p className="truncate text-xs text-muted">{activeIdentity.email}</p>
                 )}
               </div>
             </div>
-            <span className="chip text-ok shrink-0">Connected</span>
+            <span className={cn('chip shrink-0', session ? 'text-ok' : 'text-warn')}>
+              {session ? 'Connected' : 'Session paused'}
+            </span>
           </div>
 
           <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              className="btn-primary btn-sm gap-1.5"
-              disabled={busy !== null}
-              onClick={() => void handleBackupNow()}
-            >
-              {busy === 'backup' ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
-              Backup JSON now
-            </button>
+            {!session ? (
+              <button
+                type="button"
+                className="btn-primary btn-sm gap-1.5"
+                disabled={busy !== null}
+                onClick={() => void handleResume()}
+              >
+                {busy === 'resume' ? <Loader2 size={14} className="animate-spin" /> : <GoogleMark size={14} />}
+                Resume Google Drive
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn-primary btn-sm gap-1.5"
+                  disabled={busy !== null}
+                  onClick={() => void handleBackupNow()}
+                >
+                  {busy === 'backup' ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
+                  Backup JSON now
+                </button>
+                <button
+                  type="button"
+                  className="btn-outline btn-sm gap-1.5"
+                  disabled={busy !== null}
+                  onClick={() => void handleRestore()}
+                >
+                  {busy === 'restore' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                  Restore from Drive
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="btn-outline btn-sm gap-1.5"
               disabled={busy !== null}
-              onClick={() => void handleRestore()}
+              onClick={() => void handleConnect()}
             >
-              {busy === 'restore' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-              Restore from Drive
+              {busy === 'connect' ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+              Switch account
             </button>
             <button
               type="button"
@@ -430,9 +491,11 @@ function GoogleDriveSyncCard() {
         title={
           busy === 'connect'
             ? 'Connecting Google Drive…'
-            : busy === 'restore'
-              ? 'Restoring from Google Drive…'
-              : 'Backing up to Google Drive…'
+            : busy === 'resume'
+              ? 'Resuming Google Drive…'
+              : busy === 'restore'
+                ? 'Restoring from Google Drive…'
+                : 'Backing up to Google Drive…'
         }
         subtitle="Please wait while Google Drive sync completes."
       />

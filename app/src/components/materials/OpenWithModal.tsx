@@ -1,9 +1,9 @@
 import {
   Check,
-  Cloud,
   Copy,
   Download,
   ExternalLink,
+  Eye,
   Globe,
   Monitor,
 } from 'lucide-react';
@@ -21,12 +21,16 @@ import {
   type AppSuggestion,
 } from '@/services/materialUtils';
 import { getCategoryIcon } from '@/components/materials/categoryIcons';
+import type { MaterialViewerTarget } from '@/components/materials/viewerTypes';
 import { useFeedbackStore } from '@/store/useFeedbackStore';
 import { cn } from '@/utils/misc';
 
 export interface OpenWithTarget {
+  materialId?: string;
+  title?: string;
   fileName: string;
   fileSize?: number;
+  mimeType?: string;
   handle?: FSFileHandle | null;
   fullPath?: string | null;
   driveFileId?: string | null;
@@ -36,9 +40,11 @@ export interface OpenWithTarget {
 export function OpenWithModal({
   target,
   onClose,
+  onOpenInViewer,
 }: {
   target: OpenWithTarget | null;
   onClose: () => void;
+  onOpenInViewer?: (target: MaterialViewerTarget) => void;
 }) {
   const toast = useFeedbackStore((s) => s.toast);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -81,6 +87,20 @@ export function OpenWithModal({
 
     if (!target.handle) {
       if (target.driveFileId) {
+        if (app.action === 'browser' && onOpenInViewer) {
+          onOpenInViewer({
+            materialId: target.materialId,
+            title: target.title || target.fileName,
+            fileName: target.fileName,
+            fileSize: target.fileSize,
+            mimeType: target.mimeType,
+            driveFileId: target.driveFileId,
+            driveWebViewLink: target.driveWebViewLink,
+            fullPath: target.fullPath,
+          });
+          onClose();
+          return;
+        }
         setBusyId(app.id);
         try {
           await openDriveFile(
@@ -89,18 +109,12 @@ export function OpenWithModal({
               driveWebViewLink: target.driveWebViewLink || undefined,
               fileName: target.fileName,
             },
-            app.action === 'browser' ? 'web' : 'download',
+            'download',
           );
           toast({
             kind: 'success',
-            title:
-              app.action === 'browser'
-                ? 'Opened in Google Drive'
-                : `Ready for ${app.name}`,
-            message:
-              app.action === 'browser'
-                ? 'Opened cloud file in a new browser tab.'
-                : `Click "Open file" in your download bar to launch ${app.name}.`,
+            title: `Ready for ${app.name}`,
+            message: `Click "Open file" in your download bar to launch ${app.name}.`,
           });
           onClose();
         } catch (err) {
@@ -130,6 +144,19 @@ export function OpenWithModal({
     setBusyId(app.id);
     try {
       if (app.action === 'browser') {
+        if (onOpenInViewer) {
+          onOpenInViewer({
+            materialId: target.materialId,
+            title: target.title || target.fileName,
+            fileName: target.fileName,
+            fileSize: target.fileSize,
+            mimeType: target.mimeType,
+            localHandle: target.handle,
+            fullPath: target.fullPath,
+          });
+          onClose();
+          return;
+        }
         const ok = await openFileHandleInBrowser(target.handle);
         if (ok) {
           toast({ kind: 'success', title: `Opened in ${app.name}` });
@@ -200,47 +227,44 @@ export function OpenWithModal({
           </div>
         </div>
 
-        {(target.driveFileId || target.driveWebViewLink) && (
+        {onOpenInViewer && (target.driveFileId || target.handle) && (
           <button
             type="button"
-            disabled={busyId === 'gdrive-cloud'}
-            onClick={async () => {
-              setBusyId('gdrive-cloud');
-              try {
-                await openDriveFile(
-                  {
-                    driveFileId: target.driveFileId || '',
-                    driveWebViewLink: target.driveWebViewLink || undefined,
-                    fileName: target.fileName,
-                  },
-                  'web',
-                );
-                onClose();
-              } finally {
-                setBusyId(null);
-              }
+            onClick={() => {
+              onOpenInViewer({
+                materialId: target.materialId,
+                title: target.title || target.fileName,
+                fileName: target.fileName,
+                fileSize: target.fileSize,
+                mimeType: target.mimeType,
+                driveFileId: target.driveFileId,
+                driveWebViewLink: target.driveWebViewLink,
+                localHandle: target.handle,
+                fullPath: target.fullPath,
+              });
+              onClose();
             }}
             className="flex w-full items-center justify-between gap-3 rounded-lg border border-sky-500/40 bg-sky-500/10 p-3 text-left transition-colors hover:bg-sky-500/20"
           >
             <div className="flex items-center gap-3 min-w-0">
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-sky-500 text-white">
-                <Cloud size={16} />
+                <Eye size={16} />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="text-sm font-semibold text-ink">
-                    Open in Google Drive (Cloud)
+                    Open in StudyOS Viewer
                   </span>
                   <span className="rounded-full bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-400">
-                    Any Device
+                    In-App
                   </span>
                 </div>
                 <p className="mt-0.5 text-xs text-muted">
-                  Preview or edit slides/docs directly in Google Drive from any device
+                  View directly inside {typeof window !== 'undefined' ? window.location.host : 'StudyOS'} without leaving this site
                 </p>
               </div>
             </div>
-            <ExternalLink size={14} className="shrink-0 text-sky-400" />
+            <Eye size={14} className="shrink-0 text-sky-400" />
           </button>
         )}
 

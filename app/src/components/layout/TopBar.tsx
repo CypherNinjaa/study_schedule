@@ -21,6 +21,7 @@ import { useFeedbackStore } from '@/store/useFeedbackStore';
 import {
   getDriveServerSnapshot,
   getDriveStateSnapshot,
+  reconnectGoogleDrive,
   subscribeDriveState,
   syncWorkspaceWithDrive,
 } from '@/services/googleDrive';
@@ -53,8 +54,44 @@ function SaveIndicator() {
 
   const hasFile = storageMode === 'file';
   const hasGist = Boolean(syncConfig);
+  const driveAccount = driveState.account;
   const hasDrive = Boolean(driveState.session);
+  const hasDriveAccount = Boolean(driveState.session || driveAccount);
   const [manualSyncing, setManualSyncing] = useState(false);
+
+  const handleResumeDrive = async () => {
+    if (manualSyncing) return;
+    setManualSyncing(true);
+    try {
+      const session = await reconnectGoogleDrive();
+      const res = await syncWorkspaceWithDrive({
+        getData: () => useDataStore.getState().data,
+        applyRemote: (remote) => useDataStore.getState().applyDriveWorkspace(remote),
+        mode: 'auto',
+        forceReconcileMaterials: true,
+      });
+      if (res.ok) {
+        toast({
+          kind: 'success',
+          title: 'Google Drive resumed',
+          message:
+            res.action === 'pulled'
+              ? 'Loaded latest changes from Google Drive.'
+              : `${session.email || 'Google Drive'} synced.`,
+        });
+      } else {
+        toast({ kind: 'error', title: 'Google Drive sync failed', message: res.error });
+      }
+    } catch (err) {
+      toast({
+        kind: 'error',
+        title: 'Google Drive resume failed',
+        message: err instanceof Error ? err.message : 'Unable to resume Google Drive.',
+      });
+    } finally {
+      setManualSyncing(false);
+    }
+  };
 
   const triggerManualSync = async () => {
     if (manualSyncing) return;
@@ -120,7 +157,7 @@ function SaveIndicator() {
     );
   }
 
-  if (!hasFile && !hasGist && !hasDrive) {
+  if (!hasFile && !hasGist && !hasDriveAccount) {
     return (
       <div className="flex items-center gap-1.5">
         <span className="chip gap-1.5 text-xs text-muted" title="Data is currently kept in browser storage only">
@@ -146,6 +183,28 @@ function SaveIndicator() {
           <span className="hidden sm:inline">Load file</span>
         </button>
       </div>
+    );
+  }
+
+  if (!hasDrive && driveAccount) {
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => void handleResumeDrive()}
+          disabled={manualSyncing}
+          className="chip gap-1.5 border-amber-500/40 bg-amber-500/10 text-amber-500 hover:bg-amber-500/20 transition-colors cursor-pointer"
+          title={`Google Drive session paused for ${driveAccount.email || driveAccount.displayName || 'your account'} — click to resume sync`}
+        >
+          <CloudOff size={13} />
+          <span className="hidden sm:inline">Drive paused · Resume</span>
+        </button>
+        <DriveSyncOverlay
+          open={manualSyncing}
+          title="Resuming Google Drive…"
+          subtitle="Syncing your workspace & study materials."
+        />
+      </>
     );
   }
 

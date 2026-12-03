@@ -25,6 +25,7 @@ import {
   getDriveSession,
   isGoogleDriveConfigured,
   loadWorkspaceFromDrive,
+  reconnectGoogleDrive,
   type DriveSession,
 } from '@/services/googleDrive';
 import { buildSeedSubjects } from '@/data/subjects';
@@ -155,12 +156,14 @@ export function Welcome() {
   const driveConfigured = isGoogleDriveConfigured();
   const fsSupported = isFileSystemAccessSupported();
 
-  const handleConnectGoogleDrive = async () => {
+  const handleConnectGoogleDrive = async (forceSwitch = false) => {
     setDriveBusyLabel('Connecting Google Drive…');
     setDriveBusy(true);
     setDriveError(null);
     try {
-      const session = await connectGoogleDrive({ prompt: 'select_account' });
+      const session = forceSwitch
+        ? await connectGoogleDrive({ prompt: 'select_account' })
+        : await reconnectGoogleDrive();
       restoringTokenRef.current = session.accessToken;
       setDriveSession(session);
       if (!name.trim() && session.displayName) {
@@ -315,7 +318,7 @@ export function Welcome() {
                             <button
                               type="button"
                               disabled={driveBusy}
-                              onClick={() => void handleConnectGoogleDrive()}
+                              onClick={() => void handleConnectGoogleDrive(true)}
                               className="btn-ghost btn-xs"
                             >
                               Switch
@@ -334,7 +337,7 @@ export function Welcome() {
                       <button
                         type="button"
                         disabled={driveBusy}
-                        onClick={() => void handleConnectGoogleDrive()}
+                        onClick={() => void handleConnectGoogleDrive(false)}
                         className="flex w-full items-center justify-center gap-2.5 rounded-ctl border border-line bg-surface px-4 py-2.5 text-sm font-semibold text-ink shadow-sm transition-colors hover:border-accent/50 hover:bg-elevated disabled:opacity-60"
                       >
                         {driveBusy ? (

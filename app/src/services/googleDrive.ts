@@ -7,6 +7,7 @@ export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 export const STUDYOS_FOLDER_NAME = 'StudyOS Materials';
 export const DRIVE_DATA_FILENAME = 'productivity-data.json';
 const SESSION_KEY = 'pos:gdrive-session';
+const ACCOUNT_KEY = 'pos:gdrive-account';
 const EXPIRY_BUFFER_MS = 60_000;
 
 export interface DriveSession {
@@ -17,6 +18,15 @@ export interface DriveSession {
   photoUrl?: string;
   folderId?: string;
   dataFileId?: string;
+}
+
+export interface DriveAccount {
+  email?: string;
+  displayName?: string;
+  photoUrl?: string;
+  folderId?: string;
+  dataFileId?: string;
+  connectedAt: string;
 }
 
 export interface DriveUploadedFile {
@@ -35,7 +45,7 @@ interface GoogleTokenResponse {
 }
 
 interface GoogleTokenClient {
-  requestAccessToken: (opts?: { prompt?: string }) => void;
+  requestAccessToken: (opts?: { prompt?: string; hint?: string }) => void;
 }
 
 interface WindowWithGoogle extends Window {
@@ -45,6 +55,8 @@ interface WindowWithGoogle extends Window {
         initTokenClient: (config: {
           client_id: string;
           scope: string;
+          prompt?: string;
+          login_hint?: string;
           callback: (resp: GoogleTokenResponse) => void;
           error_callback?: (err: { type?: string; message?: string }) => void;
         }) => GoogleTokenClient;
@@ -55,6 +67,127 @@ interface WindowWithGoogle extends Window {
 }
 
 let scriptPromise: Promise<void> | null = null;
+let connectInFlight: Promise<DriveSession> | null = null;
+
+function getPrimaryStorage(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    if (window.localStorage) return window.localStorage;
+  } catch {
+    /* ignore restricted localStorage */
+  }
+  try {
+    if (window.sessionStorage) return window.sessionStorage;
+  } catch {
+    /* ignore restricted sessionStorage */
+  }
+  return null;
+}
+
+function readStorageItem(key: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const val = window.localStorage?.getItem(key);
+    if (val !== null && val !== undefined) return val;
+  } catch {
+    /* ignore */
+  }
+  try {
+    const legacy = window.sessionStorage?.getItem(key);
+    if (legacy !== null && legacy !== undefined) return legacy;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function writeStorageItem(key: string, value: string): void {
+  const storage = getPrimaryStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(key, value);
+  } catch {
+    /* ignore storage quota errors */
+  }
+  // Remove legacy sessionStorage copy once persisted into localStorage.
+  try {
+    if (
+      typeof window !== 'undefined' &&
+      window.localStorage &&
+      storage === window.localStorage &&
+      window.sessionStorage
+    ) {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function removeStorageItem(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage?.removeItem(key);
+  } catch {
+    /* ignore */
+  }
+  try {
+    window.sessionStorage?.removeItem(key);
+  } catch {
+    /* ignore */
+  }
+}
+
+function readStoredAccount(): DriveAccount | null {
+  const raw = readStorageItem(ACCOUNT_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<DriveAccount>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (
+      typeof parsed.email !== 'string' &&
+      typeof parsed.displayName !== 'string' &&
+      typeof parsed.folderId !== 'string' &&
+      typeof parsed.dataFileId !== 'string' &&
+      typeof parsed.connectedAt !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      email: typeof parsed.email === 'string' ? parsed.email : undefined,
+      displayName: typeof parsed.displayName === 'string' ? parsed.displayName : undefined,
+      photoUrl: typeof parsed.photoUrl === 'string' ? parsed.photoUrl : undefined,
+      folderId: typeof parsed.folderId === 'string' ? parsed.folderId : undefined,
+      dataFileId: typeof parsed.dataFileId === 'string' ? parsed.dataFileId : undefined,
+      connectedAt:
+        typeof parsed.connectedAt === 'string' ? parsed.connectedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveDriveAccount(account: DriveAccount | null): void {
+  if (!account) {
+    removeStorageItem(ACCOUNT_KEY);
+    return;
+  }
+  writeStorageItem(ACCOUNT_KEY, JSON.stringify(account));
+}
+
+function mergeAccountWithSession(
+  session: Partial<DriveSession>,
+  prev: DriveAccount | null,
+): DriveAccount {
+  return {
+    email: session.email ?? prev?.email,
+    displayName: session.displayName ?? prev?.displayName,
+    photoUrl: session.photoUrl ?? prev?.photoUrl,
+    folderId: session.folderId ?? prev?.folderId,
+    dataFileId: session.dataFileId ?? prev?.dataFileId,
+    connectedAt: prev?.connectedAt ?? new Date().toISOString(),
+  };
+}
 
 export function getGoogleClientId(): string {
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
@@ -73,24 +206,81 @@ export function isDriveSessionValid(
   return Number.isFinite(session.expiresAt) && session.expiresAt > nowMs + EXPIRY_BUFFER_MS;
 }
 
+export function getDriveAccount(): DriveAccount | null {
+  const existing = readStoredAccount();
+  if (existing) return existing;
+
+  // Backfill account metadata if a valid or legacy session exists without ACCOUNT_KEY.
+  const raw = readStorageItem(SESSION_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<DriveSession>;
+    if (
+      parsed &&
+      (parsed.email || parsed.displayName || parsed.photoUrl || parsed.folderId || parsed.dataFileId)
+    ) {
+      const account = mergeAccountWithSession(parsed, null);
+      saveDriveAccount(account);
+      return account;
+    }
+  } catch {
+    /* ignore malformed session cache */
+  }
+  return null;
+}
+
 export function getDriveSession(nowMs = Date.now()): DriveSession | null {
-  if (typeof window === 'undefined' || typeof window.sessionStorage === 'undefined') {
-    return null;
+  if (typeof window === 'undefined') return null;
+  let localRaw: string | null = null;
+  let legacySessionRaw: string | null = null;
+  try {
+    localRaw = window.localStorage?.getItem(SESSION_KEY) ?? null;
+  } catch {
+    /* ignore */
   }
   try {
-    const raw = window.sessionStorage.getItem(SESSION_KEY);
-    if (!raw) return null;
+    legacySessionRaw = window.sessionStorage?.getItem(SESSION_KEY) ?? null;
+  } catch {
+    /* ignore */
+  }
+
+  const raw = localRaw ?? legacySessionRaw;
+  if (!raw) return null;
+
+  try {
     const parsed = JSON.parse(raw) as Partial<DriveSession>;
     if (
       typeof parsed.accessToken === 'string' &&
       typeof parsed.expiresAt === 'number' &&
       isDriveSessionValid(parsed as DriveSession, nowMs)
     ) {
+      // Migrate legacy sessionStorage session into localStorage transparently.
+      if (!localRaw && legacySessionRaw && typeof window.localStorage !== 'undefined') {
+        writeStorageItem(SESSION_KEY, JSON.stringify(parsed));
+      }
+      if (!readStoredAccount()) {
+        saveDriveAccount(mergeAccountWithSession(parsed, null));
+      }
       return parsed as DriveSession;
     }
-    window.sessionStorage.removeItem(SESSION_KEY);
+
+    // Session expired: preserve account identity so the user never has to re-pick their account.
+    if (parsed && typeof parsed === 'object') {
+      const prevAccount = readStoredAccount();
+      if (
+        prevAccount ||
+        parsed.email ||
+        parsed.displayName ||
+        parsed.photoUrl ||
+        parsed.folderId ||
+        parsed.dataFileId
+      ) {
+        saveDriveAccount(mergeAccountWithSession(parsed, prevAccount));
+      }
+    }
+    removeStorageItem(SESSION_KEY);
   } catch {
-    /* ignore malformed session cache */
+    removeStorageItem(SESSION_KEY);
   }
   return null;
 }
@@ -103,6 +293,8 @@ export const DRIVE_POLL_INTERVAL_MS = 30_000;
 
 export interface DriveSyncSnapshot {
   session: DriveSession | null;
+  account: DriveAccount | null;
+  needsReconnect: boolean;
   syncStatus: 'idle' | 'queued' | 'syncing' | 'synced' | 'error';
   lastSyncedAt: string | null;
   error: string | null;
@@ -110,9 +302,14 @@ export interface DriveSyncSnapshot {
   backoffUntil?: number | null;
 }
 
+const initialSession = getDriveSession();
+const initialAccount = getDriveAccount();
+
 const driveListeners = new Set<() => void>();
 let currentSnapshot: DriveSyncSnapshot = {
-  session: getDriveSession(),
+  session: initialSession,
+  account: initialAccount,
+  needsReconnect: !initialSession && Boolean(initialAccount),
   syncStatus: 'idle',
   lastSyncedAt: null,
   error: null,
@@ -121,6 +318,8 @@ let currentSnapshot: DriveSyncSnapshot = {
 };
 const SERVER_SNAPSHOT: DriveSyncSnapshot = {
   session: null,
+  account: null,
+  needsReconnect: false,
   syncStatus: 'idle',
   lastSyncedAt: null,
   error: null,
@@ -180,11 +379,15 @@ export function resetDriveSyncState(): void {
   consecutiveRateLimitErrors = 0;
   backoffUntilMs = 0;
   scheduledSyncCallbacks = null;
+  connectInFlight = null;
   if (driveSyncTimer) {
     clearTimeout(driveSyncTimer);
     driveSyncTimer = null;
   }
   updateDriveSnapshot({
+    session: null,
+    account: null,
+    needsReconnect: false,
     syncStatus: 'idle',
     pendingChanges: false,
     backoffUntil: null,
@@ -201,6 +404,10 @@ export function markDriveLocalDirty(): void {
     updateDriveSnapshot({
       pendingChanges: true,
       syncStatus: currentSnapshot.syncStatus === 'syncing' ? 'syncing' : 'queued',
+    });
+  } else if (getDriveAccount()) {
+    updateDriveSnapshot({
+      pendingChanges: true,
     });
   }
 }
@@ -255,13 +462,78 @@ function clearDriveBackoff(): void {
   backoffUntilMs = 0;
 }
 
+function clearDriveAccessToken(): void {
+  const existingSession = currentSnapshot.session;
+  const existingAccount = readStoredAccount();
+  let nextAccount = existingAccount;
+  if (existingSession) {
+    nextAccount = mergeAccountWithSession(existingSession, existingAccount);
+    saveDriveAccount(nextAccount);
+  }
+  removeStorageItem(SESSION_KEY);
+  if (driveSyncTimer) {
+    clearTimeout(driveSyncTimer);
+    driveSyncTimer = null;
+  }
+  updateDriveSnapshot({
+    session: null,
+    account: nextAccount,
+    needsReconnect: Boolean(nextAccount),
+    syncStatus: 'idle',
+    pendingChanges: isDriveLocalDirty(),
+  });
+}
+
+export function refreshDriveSnapshotFromStorage(): void {
+  const session = getDriveSession();
+  const account = getDriveAccount();
+  const needsReconnect = !session && Boolean(account);
+  const prev = currentSnapshot;
+  const sameSession =
+    (prev.session === null && session === null) ||
+    (prev.session !== null &&
+      session !== null &&
+      prev.session.accessToken === session.accessToken &&
+      prev.session.expiresAt === session.expiresAt &&
+      prev.session.folderId === session.folderId &&
+      prev.session.dataFileId === session.dataFileId);
+  const sameAccount =
+    (prev.account === null && account === null) ||
+    (prev.account !== null &&
+      account !== null &&
+      prev.account.email === account.email &&
+      prev.account.displayName === account.displayName &&
+      prev.account.folderId === account.folderId &&
+      prev.account.dataFileId === account.dataFileId);
+  if (sameSession && sameAccount && prev.needsReconnect === needsReconnect) {
+    return;
+  }
+  updateDriveSnapshot({
+    session,
+    account,
+    needsReconnect,
+    syncStatus: session ? prev.syncStatus : 'idle',
+    pendingChanges: session || account ? isDriveLocalDirty() : false,
+    error: session ? prev.error : null,
+  });
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === null || ev.key === SESSION_KEY || ev.key === ACCOUNT_KEY) {
+      refreshDriveSnapshotFromStorage();
+    }
+  });
+}
+
 function saveDriveSession(session: DriveSession | null): void {
   const prevSession = currentSnapshot.session;
+  const prevAccount = currentSnapshot.account ?? readStoredAccount();
+  const prevEmail = prevSession?.email ?? prevAccount?.email;
   const accountChanged = Boolean(
-    prevSession &&
-      session &&
-      ((prevSession.email && session.email && prevSession.email !== session.email) ||
-        (!prevSession.email && prevSession.accessToken !== session.accessToken)),
+    session &&
+      ((prevEmail && session.email && prevEmail !== session.email) ||
+        (prevSession && !prevEmail && !session.email && prevSession.accessToken !== session.accessToken)),
   );
   if (!session || accountChanged) {
     lastKnownRemoteModifiedTime = null;
@@ -282,24 +554,39 @@ function saveDriveSession(session: DriveSession | null): void {
     }
   }
 
-  if (typeof window !== 'undefined' && typeof window.sessionStorage !== 'undefined') {
-    try {
-      if (!session) {
-        window.sessionStorage.removeItem(SESSION_KEY);
-      } else {
-        window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
-      }
-    } catch {
-      /* ignore storage quota errors */
-    }
+  if (!session) {
+    removeStorageItem(SESSION_KEY);
+    removeStorageItem(ACCOUNT_KEY);
+    updateDriveSnapshot({
+      session: null,
+      account: null,
+      needsReconnect: false,
+      syncStatus: 'idle',
+      pendingChanges: false,
+      backoffUntil: null,
+      error: null,
+    });
+    return;
   }
+
+  writeStorageItem(SESSION_KEY, JSON.stringify(session));
+  const nextAccount = mergeAccountWithSession(session, accountChanged ? null : prevAccount);
+  saveDriveAccount(nextAccount);
   updateDriveSnapshot({
     session,
-    syncStatus: session ? currentSnapshot.syncStatus : 'idle',
-    pendingChanges: session ? isDriveLocalDirty() : false,
-    backoffUntil: session && backoffUntilMs > Date.now() ? backoffUntilMs : null,
-    error: session ? currentSnapshot.error : null,
+    account: nextAccount,
+    needsReconnect: false,
+    syncStatus: currentSnapshot.syncStatus,
+    pendingChanges: isDriveLocalDirty(),
+    backoffUntil: backoffUntilMs > Date.now() ? backoffUntilMs : null,
+    error: null,
   });
+}
+
+export function preloadGoogleIdentityScript(): void {
+  if (!isGoogleDriveConfigured()) return;
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  void loadGoogleIdentityScript().catch(() => {});
 }
 
 export function loadGoogleIdentityScript(): Promise<void> {
@@ -374,8 +661,12 @@ async function fetchDriveUser(
 }
 
 export async function connectGoogleDrive(opts?: {
-  prompt?: '' | 'consent' | 'select_account';
+  prompt?: '' | 'consent' | 'select_account' | 'none';
+  loginHint?: string;
+  timeoutMs?: number;
 }): Promise<DriveSession> {
+  if (connectInFlight) return connectInFlight;
+
   const clientId = getGoogleClientId();
   if (!clientId) {
     throw new Error(
@@ -383,46 +674,93 @@ export async function connectGoogleDrive(opts?: {
     );
   }
 
-  await loadGoogleIdentityScript();
-  const oauth2 = (window as WindowWithGoogle).google?.accounts?.oauth2;
-  if (!oauth2) {
-    throw new Error('Google OAuth client is unavailable.');
-  }
+  connectInFlight = (async () => {
+    await loadGoogleIdentityScript();
+    const oauth2 = (window as WindowWithGoogle).google?.accounts?.oauth2;
+    if (!oauth2) {
+      throw new Error('Google OAuth client is unavailable.');
+    }
 
-  const tokenResp = await new Promise<GoogleTokenResponse>((resolve, reject) => {
-    const client = oauth2.initTokenClient({
-      client_id: clientId,
-      scope: DRIVE_SCOPE,
-      callback: (resp) => {
-        if (resp.error || !resp.access_token) {
-          reject(new Error(resp.error_description || resp.error || 'Google sign-in failed.'));
-          return;
-        }
-        resolve(resp);
-      },
-      error_callback: (err) => {
-        reject(new Error(err.message || err.type || 'Google sign-in window closed.'));
-      },
+    const existing = getDriveSession();
+    const remembered = getDriveAccount();
+    const hint =
+      opts?.prompt === 'select_account'
+        ? opts?.loginHint
+        : (opts?.loginHint ?? existing?.email ?? remembered?.email);
+    const resolvedPrompt = opts?.prompt ?? (hint ? '' : 'select_account');
+
+    const tokenResp = await new Promise<GoogleTokenResponse>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        fn();
+      };
+      if (resolvedPrompt === 'none') {
+        timer = setTimeout(() => {
+          finish(() => reject(new Error('Silent Google authorization timed out.')));
+        }, opts?.timeoutMs ?? 8000);
+      }
+
+      const client = oauth2.initTokenClient({
+        client_id: clientId,
+        scope: DRIVE_SCOPE,
+        ...(hint ? { login_hint: hint } : {}),
+        callback: (resp) => {
+          if (resp.error || !resp.access_token) {
+            finish(() =>
+              reject(new Error(resp.error_description || resp.error || 'Google sign-in failed.')),
+            );
+            return;
+          }
+          finish(() => resolve(resp));
+        },
+        error_callback: (err) => {
+          finish(() =>
+            reject(new Error(err.message || err.type || 'Google sign-in window closed.')),
+          );
+        },
+      });
+      client.requestAccessToken({
+        prompt: resolvedPrompt,
+        ...(hint ? { hint } : {}),
+      });
     });
-    client.requestAccessToken({ prompt: opts?.prompt ?? '' });
+
+    const accessToken = tokenResp.access_token!;
+    const expiresInSec = typeof tokenResp.expires_in === 'number' ? tokenResp.expires_in : 3600;
+    const userInfo = await fetchDriveUser(accessToken);
+    const prevMeta = existing ?? remembered;
+    const isSameUser =
+      !prevMeta?.email || !userInfo.email || prevMeta.email === userInfo.email;
+
+    const session: DriveSession = {
+      accessToken,
+      expiresAt: Date.now() + expiresInSec * 1000,
+      email: userInfo.email ?? (isSameUser ? prevMeta?.email : undefined),
+      displayName: userInfo.displayName ?? (isSameUser ? prevMeta?.displayName : undefined),
+      photoUrl: userInfo.photoUrl ?? (isSameUser ? prevMeta?.photoUrl : undefined),
+      folderId: isSameUser ? prevMeta?.folderId : undefined,
+      dataFileId: isSameUser ? prevMeta?.dataFileId : undefined,
+    };
+    saveDriveSession(session);
+    return session;
+  })().finally(() => {
+    connectInFlight = null;
   });
 
-  const accessToken = tokenResp.access_token!;
-  const expiresInSec = typeof tokenResp.expires_in === 'number' ? tokenResp.expires_in : 3600;
-  const userInfo = await fetchDriveUser(accessToken);
-  const existing = getDriveSession();
+  return connectInFlight;
+}
 
-  const session: DriveSession = {
-    accessToken,
-    expiresAt: Date.now() + expiresInSec * 1000,
-    email: userInfo.email ?? existing?.email,
-    displayName: userInfo.displayName ?? existing?.displayName,
-    photoUrl: userInfo.photoUrl ?? existing?.photoUrl,
-    folderId: existing?.folderId,
-    dataFileId: existing?.dataFileId,
-  };
-  saveDriveSession(session);
-  return session;
+export async function reconnectGoogleDrive(): Promise<DriveSession> {
+  const account = getDriveAccount();
+  return connectGoogleDrive(
+    account?.email
+      ? { prompt: '', loginHint: account.email }
+      : { prompt: 'select_account' },
+  );
 }
 
 export function disconnectGoogleDrive(): void {
@@ -459,8 +797,8 @@ export async function ensureStudyOSFolder(token: string): Promise<string> {
   );
 
   if (listRes.status === 401) {
-    saveDriveSession(null);
-    throw new Error('Google Drive session expired. Please reconnect and try again.');
+    clearDriveAccessToken();
+    throw new Error('Google Drive session expired. Please resume and try again.');
   }
 
   if (listRes.ok) {
@@ -552,8 +890,8 @@ export async function uploadFileToDrive(
 
     xhr.onload = () => {
       if (xhr.status === 401) {
-        saveDriveSession(null);
-        reject(new Error('Google Drive authorization expired. Please try uploading again.'));
+        clearDriveAccessToken();
+        reject(new Error('Google Drive authorization expired. Please resume and try uploading again.'));
         return;
       }
       if (xhr.status < 200 || xhr.status >= 300) {
@@ -599,22 +937,132 @@ export async function uploadFileToDrive(
   return result;
 }
 
-export async function downloadDriveFileBlob(fileId: string): Promise<Blob> {
-  const session = await getValidDriveSession();
-  const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
-    {
-      headers: { Authorization: `Bearer ${session.accessToken}` },
-    },
-  );
+export class DriveHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'DriveHttpError';
+    this.status = status;
+  }
+}
+
+const GOOGLE_WORKSPACE_PDF_EXPORT_MIMES = new Set([
+  'application/vnd.google-apps.document',
+  'application/vnd.google-apps.presentation',
+  'application/vnd.google-apps.spreadsheet',
+  'application/vnd.google-apps.drawing',
+]);
+
+export function isGoogleWorkspaceMime(mimeType?: string): boolean {
+  return Boolean(mimeType && GOOGLE_WORKSPACE_PDF_EXPORT_MIMES.has(mimeType.toLowerCase()));
+}
+
+export function getDriveEmbedPreviewUrl(
+  fileId: string,
+  kind: 'file' | 'docs' | 'sheets' | 'slides' = 'file',
+): string {
+  const safeId = encodeURIComponent(fileId);
+  switch (kind) {
+    case 'docs':
+      return `https://docs.google.com/document/d/${safeId}/preview`;
+    case 'slides':
+      return `https://docs.google.com/presentation/d/${safeId}/preview`;
+    case 'sheets':
+      return `https://docs.google.com/spreadsheets/d/${safeId}/preview`;
+    default:
+      return `https://drive.google.com/file/d/${safeId}/preview`;
+  }
+}
+
+export async function fetchDriveFileContent(
+  fileId: string,
+  opts?: {
+    mimeType?: string;
+    onProgress?: (pct: number | null) => void;
+    signal?: AbortSignal;
+    requireExistingSession?: boolean;
+  },
+): Promise<{ blob: Blob; mimeType: string; exportedAsPdf: boolean }> {
+  const session = opts?.requireExistingSession
+    ? getDriveSession()
+    : await getValidDriveSession();
+  if (!session) {
+    throw new DriveHttpError(
+      'Google Drive session paused. Resume Google Drive to load this file.',
+      401,
+    );
+  }
+
+  const exportedAsPdf = isGoogleWorkspaceMime(opts?.mimeType);
+  const url = exportedAsPdf
+    ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=application%2Fpdf`
+    : `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${session.accessToken}` },
+    signal: opts?.signal,
+  });
   if (res.status === 401) {
-    saveDriveSession(null);
-    throw new Error('Google Drive authorization expired. Reconnect and try again.');
+    clearDriveAccessToken();
+    throw new DriveHttpError(
+      'Google Drive authorization expired. Resume Google Drive and try again.',
+      401,
+    );
   }
   if (!res.ok) {
-    throw new Error(`Unable to download file from Google Drive (${res.status}).`);
+    throw new DriveHttpError(
+      `Unable to download file from Google Drive (${res.status}).`,
+      res.status,
+    );
   }
-  return res.blob();
+
+  const responseMime =
+    (exportedAsPdf ? 'application/pdf' : res.headers.get('Content-Type') || opts?.mimeType) ||
+    'application/octet-stream';
+
+  if (opts?.onProgress && res.body && typeof res.body.getReader === 'function') {
+    const contentLength = Number(res.headers.get('Content-Length') || '0');
+    const reader = res.body.getReader();
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    let loaded = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        const copy = new Uint8Array(value.byteLength);
+        copy.set(value);
+        chunks.push(copy);
+        loaded += value.byteLength;
+        if (Number.isFinite(contentLength) && contentLength > 0) {
+          opts.onProgress(Math.min(100, Math.round((loaded / contentLength) * 100)));
+        } else {
+          opts.onProgress(null);
+        }
+      }
+    }
+
+    opts.onProgress(100);
+    return {
+      blob: new Blob(chunks, { type: responseMime }),
+      mimeType: responseMime,
+      exportedAsPdf,
+    };
+  }
+
+  const blob = await res.blob();
+  const resolvedMime = exportedAsPdf ? 'application/pdf' : blob.type || responseMime;
+  return {
+    blob: blob.type === resolvedMime ? blob : new Blob([blob], { type: resolvedMime }),
+    mimeType: resolvedMime,
+    exportedAsPdf,
+  };
+}
+
+export async function downloadDriveFileBlob(fileId: string): Promise<Blob> {
+  const { blob } = await fetchDriveFileContent(fileId);
+  return blob;
 }
 
 export async function openDriveFile(
@@ -654,7 +1102,7 @@ export async function findAllStudyOSFolders(token: string): Promise<string[]> {
       { headers: { Authorization: `Bearer ${token}` } },
     );
     if (res.status === 401) {
-      saveDriveSession(null);
+      clearDriveAccessToken();
       return [];
     }
     if (!res.ok) return [];
@@ -687,7 +1135,7 @@ async function findDriveDataMeta(
       { headers: { Authorization: `Bearer ${token}` } },
     );
     if (res.status === 401) {
-      saveDriveSession(null);
+      clearDriveAccessToken();
       return null;
     }
     if (!res.ok) {
@@ -833,7 +1281,7 @@ export async function loadWorkspaceFromDrive(
       { headers: { Authorization: `Bearer ${session.accessToken}` } },
     );
     if (res.status === 401) {
-      saveDriveSession(null);
+      clearDriveAccessToken();
       return { ok: false, error: 'Google Drive session expired.' };
     }
     if (!res.ok) {
@@ -958,7 +1406,7 @@ export async function saveWorkspaceToDrive(
         },
       );
       if (res.status === 401) {
-        saveDriveSession(null);
+        clearDriveAccessToken();
         return { ok: false, error: 'Google Drive session expired.' };
       }
       if (!res.ok) {
@@ -1024,7 +1472,7 @@ export async function saveWorkspaceToDrive(
       },
     );
     if (res.status === 401) {
-      saveDriveSession(null);
+      clearDriveAccessToken();
       return { ok: false, error: 'Google Drive session expired.' };
     }
     if (!res.ok) {
@@ -1197,8 +1645,8 @@ async function createOrFindDriveFolder(
     { headers: { Authorization: `Bearer ${token}` } },
   );
   if (findRes.status === 401) {
-    saveDriveSession(null);
-    throw new Error('Google Drive authorization expired. Please reconnect and try again.');
+    clearDriveAccessToken();
+    throw new Error('Google Drive authorization expired. Please resume and try again.');
   }
   if (findRes.ok) {
     const found = (await findRes.json()) as { files?: { id: string }[] };
@@ -1289,7 +1737,7 @@ export async function uploadFolderToDrive(
       },
     );
     if (res.status === 401) {
-      saveDriveSession(null);
+      clearDriveAccessToken();
       throw new Error('Google Drive authorization expired during folder upload.');
     }
     if (!res.ok) {
@@ -1339,7 +1787,7 @@ export async function listDriveFolderEntries(folderId: string): Promise<{
       { headers: { Authorization: `Bearer ${session.accessToken}` } },
     );
     if (res.status === 401) {
-      saveDriveSession(null);
+      clearDriveAccessToken();
       return { status: 'auth-required', entries: [] };
     }
     if (!res.ok) {
@@ -1433,7 +1881,7 @@ async function fetchRemoteDataMeta(
         { headers: { Authorization: `Bearer ${token}` } },
       );
       if (res.status === 401) {
-        saveDriveSession(null);
+        clearDriveAccessToken();
         return null;
       }
       if (res.ok) {
@@ -1772,8 +2220,12 @@ export function startDriveAutoSync(
   getData: () => AppData | null,
   applyRemote: (d: AppData) => Promise<void>,
 ): () => void {
+  preloadGoogleIdentityScript();
+  refreshDriveSnapshotFromStorage();
+
   let lastFocusCheck = 0;
   const runSilent = () => {
+    refreshDriveSnapshotFromStorage();
     if (!getDriveSession()) return;
     if (backoffUntilMs > Date.now()) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
